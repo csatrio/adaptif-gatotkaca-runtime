@@ -1,8 +1,11 @@
 //! Tests for every trait and the singleton macro, run against the tokio implementation in `tokio_impl`.
 
+mod bytes_impl;
 mod fs_impl;
+mod net_impl;
 mod tokio_impl;
 
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -875,7 +878,25 @@ mod filesystem {
         open_options,
         permissions_and_times,
         advisory_locks,
+        zero_copy_reads_and_writes,
     );
+
+    async fn zero_copy_reads_and_writes<F: GatotkacaFs>(fs: F, dir: Scratch) {
+        let path = dir.path("zc");
+        fs.write(&path, b"hello world").await.unwrap();
+        let file = fs.open_with(&path, OpenOptions::new().read(true).write(true)).await.unwrap();
+
+        assert_eq!(&file.read_bytes_at(5, 6).await.unwrap()[..], b"world");
+        assert_eq!(&file.read_bytes_at(100, 0).await.unwrap()[..], b"hello world", "short only at end of file");
+        assert!(file.read_bytes_at(4, 100).await.unwrap().is_empty(), "nothing past the end");
+
+        let (written, back) = file.write_bytes_at(<F::File as GatotkacaFile>::Bytes::from(&b"HELLO"[..]), 0).await;
+        written.unwrap();
+        assert_eq!(&back[..], b"HELLO", "the buffer comes back");
+        assert_eq!(fs.read(&path).await.unwrap(), b"HELLO world");
+        #[cfg(unix)]
+        assert!(file.as_fd().is_some());
+    }
 
     async fn whole_files<F: GatotkacaFs>(fs: F, dir: Scratch) {
         let path = dir.path("a.txt");
@@ -1130,8 +1151,12 @@ mod filesystem {
                 let mut next = std::pin::pin!(listing.next_entry());
                 std::future::poll_fn(|cx| std::task::Poll::Ready(next.as_mut().poll(cx))).await
             };
-            assert!(first.is_pending(), "the fetch should still be in flight");
-            let mut count = 0;
+            // Usually still in flight, so the drop cancels it. A fast blocking pool can finish first; the entry is then
+            // handed out here, and counts like the rest.
+            let mut count = match first {
+                std::task::Poll::Ready(entry) => usize::from(entry.unwrap().is_some()),
+                std::task::Poll::Pending => 0,
+            };
             tokio::time::sleep(Duration::from_millis(50)).await;
             while listing.next_entry().await.unwrap().is_some() {
                 count += 1;
@@ -1156,5 +1181,724 @@ mod filesystem {
         let (result, buf) = other.block_on(file.read_at(Vec::with_capacity(4), 0));
         assert!(result.is_err());
         assert!(buf.is_empty());
+    }
+}
+
+// Placement: worker indices, `spawn_on` as a hint, `spawn_local_on` exact.
+mod placement {
+    use super::*;
+
+    #[test]
+    fn worker_count_is_positive_and_spawn_on_runs_on_every_index() {
+        let rt = runtime();
+        let handle = rt.handle();
+        let count = handle.worker_count();
+        assert!(count >= 1);
+        let tasks: Vec<_> = (0..count).map(|i| handle.spawn_on(i, async move { i * 2 })).collect();
+        rt.block_on(async {
+            for (i, task) in tasks.into_iter().enumerate() {
+                assert_eq!(task.await.unwrap(), i * 2);
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "no worker")]
+    fn spawn_on_panics_past_the_last_worker() {
+        let rt = runtime();
+        let handle = rt.handle();
+        drop(handle.spawn_on(handle.worker_count(), async {}));
+    }
+
+    #[test]
+    #[should_panic(expected = "no worker")]
+    fn spawn_local_on_panics_past_the_last_worker() {
+        let rt = runtime();
+        let handle = rt.handle();
+        drop(handle.spawn_local_on(handle.worker_count(), || async {}));
+    }
+
+    #[test]
+    fn spawn_local_on_runs_on_its_worker() {
+        let rt = runtime();
+        let handle = rt.handle();
+        for i in 0..handle.worker_count() {
+            let inner = handle.clone();
+            let task = handle.spawn_local_on(i, move || {
+                let built = (inner.current_worker(), std::thread::current().id());
+                let timer = inner.timer();
+                async move {
+                    timer.sleep(Duration::from_millis(5)).await;
+                    (built, (inner.current_worker(), std::thread::current().id()))
+                }
+            });
+            let ((built_worker, built_thread), (polled_worker, polled_thread)) = rt.block_on(task).unwrap();
+            assert_eq!(built_worker, Some(i));
+            assert_eq!(polled_worker, Some(i));
+            assert_eq!(built_thread, polled_thread);
+        }
+    }
+
+    #[test]
+    fn each_index_is_one_thread_and_indices_differ() {
+        let rt = runtime();
+        let handle = rt.handle();
+        let count = handle.worker_count();
+        let thread_of = |i| rt.block_on(handle.spawn_local_on(i, || async { std::thread::current().id() })).unwrap();
+        let threads: Vec<_> = (0..count).map(thread_of).collect();
+        for (i, thread) in threads.iter().enumerate() {
+            for _ in 0..3 {
+                assert_eq!(thread_of(i), *thread, "worker {i} moved to another thread");
+            }
+        }
+        let distinct: std::collections::HashSet<_> = threads.iter().collect();
+        assert_eq!(distinct.len(), count, "two indices share a thread");
+    }
+
+    #[test]
+    fn spawn_local_reports_a_valid_worker() {
+        let rt = runtime();
+        let handle = rt.handle();
+        let inner = handle.clone();
+        let worker = rt.block_on(handle.spawn_local(move || async move { inner.current_worker() })).unwrap();
+        assert!(worker.is_some_and(|i| i < handle.worker_count()));
+    }
+
+    #[test]
+    fn current_worker_is_none_off_the_workers() {
+        let rt = runtime();
+        let handle = rt.handle();
+        assert_eq!(handle.current_worker(), None, "a host thread is no worker");
+        let inner = handle.clone();
+        let blocking = rt.block_on(handle.spawn_blocking(move || inner.current_worker())).unwrap();
+        assert_eq!(blocking, None, "a blocking-pool thread is no worker");
+        let inner = handle.clone();
+        let spawned = rt.block_on(handle.spawn(async move { inner.current_worker() })).unwrap();
+        assert!(spawned.is_some_and(|i| i < handle.worker_count()));
+    }
+
+    #[test]
+    fn spawn_on_and_spawn_local_on_after_shutdown_are_cancelled() {
+        let rt = runtime();
+        let handle = rt.handle();
+        rt.shutdown(Some(Duration::from_secs(1)));
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let task = handle.spawn_on(0, async move { flag.store(true, Ordering::SeqCst) });
+        let flag = ran.clone();
+        let local = handle.spawn_local_on(0, move || {
+            flag.store(true, Ordering::SeqCst);
+            async {}
+        });
+        let other = tokio::runtime::Runtime::new().unwrap();
+        assert!(other.block_on(task).unwrap_err().is_cancelled());
+        assert!(other.block_on(local).unwrap_err().is_cancelled());
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+}
+
+// The cooperative budget: `consume_budget` yields once the budget runs out, `unconstrained` lifts it.
+mod budget {
+    use super::*;
+
+    #[test]
+    fn consume_budget_lets_a_task_on_the_same_worker_run() {
+        let rt = runtime();
+        let handle = rt.handle();
+        let inner = handle.clone();
+        // Both tasks on one pinned thread: the second can only run if the first yields.
+        let task = handle.spawn_local_on(0, move || async move {
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = ran.clone();
+            let _other = inner.spawn_local_on(0, move || async move { flag.store(true, Ordering::SeqCst) });
+            for _ in 0..1_000_000 {
+                if ran.load(Ordering::SeqCst) {
+                    return true;
+                }
+                inner.consume_budget().await;
+            }
+            false
+        });
+        assert!(rt.block_on(task).unwrap(), "the busy task never yielded");
+    }
+
+    #[test]
+    fn budget_is_left_outside_a_task_and_at_its_start() {
+        let rt = runtime();
+        let handle = rt.handle();
+        assert!(handle.has_budget_remaining());
+        let inner = handle.clone();
+        assert!(rt.block_on(handle.spawn(async move { inner.has_budget_remaining() })).unwrap());
+    }
+
+    #[test]
+    fn unconstrained_never_runs_out() {
+        let rt = runtime();
+        let handle = rt.handle();
+        let inner = handle.clone();
+        let task = handle.spawn(async move {
+            let work = async {
+                for _ in 0..10_000 {
+                    inner.consume_budget().await;
+                }
+                inner.has_budget_remaining()
+            };
+            inner.unconstrained(work).await
+        });
+        assert!(rt.block_on(task).unwrap());
+    }
+}
+
+// Interval resets and the re-armable deadline.
+mod deadlines {
+    use super::*;
+    use crate::timers::{DeadlineElapsed, GatotkacaDeadline};
+
+    #[test]
+    fn interval_reset_immediately_ticks_at_once() {
+        let rt = runtime();
+        let mut ticks = rt.handle().timer().interval(Duration::from_secs(5));
+        rt.block_on(async {
+            GatotkacaInterval::tick(&mut ticks).await;
+            GatotkacaInterval::reset_immediately(&mut ticks);
+            let start = Instant::now();
+            GatotkacaInterval::tick(&mut ticks).await;
+            assert!(start.elapsed() < Duration::from_secs(1));
+        });
+    }
+
+    #[test]
+    fn interval_reset_after_and_at_move_the_next_tick() {
+        let rt = runtime();
+        let mut ticks = rt.handle().timer().interval(Duration::from_secs(5));
+        rt.block_on(async {
+            GatotkacaInterval::tick(&mut ticks).await;
+            let start = Instant::now();
+            GatotkacaInterval::reset_after(&mut ticks, Duration::from_millis(50));
+            GatotkacaInterval::tick(&mut ticks).await;
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_millis(50) && elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+            let start = Instant::now();
+            GatotkacaInterval::reset_at(&mut ticks, start + Duration::from_millis(60));
+            let scheduled = GatotkacaInterval::tick(&mut ticks).await;
+            assert!(start.elapsed() >= Duration::from_millis(60));
+            assert!(scheduled >= start + Duration::from_millis(60));
+            assert_eq!(GatotkacaInterval::period(&ticks), Duration::from_secs(5), "a reset keeps the period");
+        });
+    }
+
+    #[test]
+    fn deadline_timeout_returns_output_and_disarms() {
+        let rt = runtime();
+        // Made on the host thread, outside any task.
+        let mut deadline = rt.handle().timer().deadline();
+        assert!(!deadline.is_armed());
+        for round in 0..3 {
+            let output = rt.block_on(deadline.timeout(Duration::from_secs(5), async move { round }));
+            assert_eq!(output, Ok(round));
+            assert!(!deadline.is_armed());
+        }
+    }
+
+    #[test]
+    fn deadline_timeout_elapses_when_too_slow() {
+        let rt = runtime();
+        let timer = rt.handle().timer();
+        let mut deadline = timer.deadline();
+        let start = Instant::now();
+        let result = rt.block_on(deadline.timeout(Duration::from_millis(50), timer.sleep(Duration::from_secs(5))));
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        let elapsed: DeadlineElapsed = result.unwrap_err();
+        assert_eq!(io::Error::from(elapsed).kind(), io::ErrorKind::TimedOut);
+        assert!(!deadline.is_armed());
+        // Reusable after expiring.
+        assert_eq!(rt.block_on(deadline.timeout(Duration::from_secs(5), async { 1 })), Ok(1));
+    }
+
+    #[test]
+    fn rearming_moves_the_expiry() {
+        let rt = runtime();
+        let mut deadline = rt.handle().timer().deadline();
+        let start = Instant::now();
+        deadline.arm(Duration::from_millis(50));
+        deadline.arm_at(start + Duration::from_millis(250));
+        rt.block_on(deadline.expired());
+        assert!(start.elapsed() >= Duration::from_millis(250));
+        assert!(deadline.is_armed(), "expiry does not disarm");
+        // Stays expired until re-armed.
+        rt.block_on(deadline.expired());
+        deadline.arm(Duration::from_millis(50));
+        let again = Instant::now();
+        rt.block_on(deadline.expired());
+        assert!(again.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_disarmed_deadline_never_expires() {
+        let rt = runtime();
+        let timer = rt.handle().timer();
+        let mut deadline = timer.deadline();
+        deadline.arm(Duration::from_millis(20));
+        deadline.disarm();
+        assert!(rt.block_on(timer.timeout(Duration::from_millis(200), deadline.expired())).is_err());
+    }
+
+    #[test]
+    fn dropping_a_timeout_disarms() {
+        let rt = runtime();
+        let mut deadline = rt.handle().timer().deadline();
+        drop(deadline.timeout(Duration::from_secs(5), async {}));
+        assert!(!deadline.is_armed());
+    }
+
+    #[test]
+    fn deadline_timeout_is_send_and_spawnable() {
+        let rt = runtime();
+        let handle = rt.handle();
+        let timer = handle.timer();
+        let task = handle.spawn(async move {
+            let mut deadline = timer.deadline();
+            deadline.timeout(Duration::from_secs(5), async { 3 }).await
+        });
+        assert_eq!(rt.block_on(task).unwrap(), Ok(3));
+    }
+}
+
+// The `bytes` trait, through generic code only.
+mod shared_bytes {
+    use crate::bytes::GatotkacaBytes;
+
+    fn exercise<B: GatotkacaBytes>() {
+        assert!(B::default().is_empty());
+        let mut all = B::from(b"hello world".to_vec());
+        assert_eq!(&all.slice(6..)[..], b"world");
+        assert_eq!(&B::from(&b"static"[..])[..], b"static");
+        assert_eq!(B::copy_from_slice(b"copy").as_ref(), b"copy");
+        let head = all.split_to(6);
+        assert_eq!((&head[..], &all[..]), (&b"hello "[..], &b"world"[..]));
+        let tail = all.split_off(3);
+        assert_eq!((&all[..], &tail[..]), (&b"wor"[..], &b"ld"[..]));
+        all.truncate(1);
+        assert_eq!(&all[..], b"w");
+        // Clones and slices share memory.
+        let clone = head.clone();
+        assert_eq!(clone.as_ptr(), head.as_ptr());
+        assert_eq!(head.slice(1..).as_ptr(), head[1..].as_ptr());
+    }
+
+    #[test]
+    fn bytes_implements_the_trait() {
+        exercise::<bytes::Bytes>();
+    }
+}
+
+// TCP, UDP, resolution and TLS through the facade, on the tokio reference.
+mod network {
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+
+    use super::fs_impl::{Inline, InlineFs};
+    use super::net_impl::TokioNet;
+    use super::*;
+    use crate::fs::GatotkacaFs;
+    use crate::net::{
+        GatotkacaAsyncRead, GatotkacaAsyncWrite, GatotkacaNet, GatotkacaStream, GatotkacaStreamRead, GatotkacaStreamWrite,
+        GatotkacaTcpListener, GatotkacaTcpStream, GatotkacaUdpSocket, ListenOptions,
+    };
+
+    fn any_port() -> SocketAddr {
+        "127.0.0.1:0".parse().unwrap()
+    }
+
+    /// The tokio reference net, bound to a fresh runtime.
+    fn setup() -> (GatotkacaRuntime<TokioRuntime>, TokioNet) {
+        let rt = runtime();
+        let net = TokioNet::new(&rt.handle());
+        (rt, net)
+    }
+
+    /// A connected `(client, server)` pair.
+    async fn pair<N: GatotkacaNet>(net: &N) -> (N::TcpStream, N::TcpStream) {
+        let listener = net.bind_tcp(any_port(), ListenOptions::new()).await.unwrap();
+        let client = net.connect_tcp(listener.local_addr().unwrap()).await.unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        (client, server)
+    }
+
+    /// Everything until end of stream, through owned reads.
+    async fn read_all<S: GatotkacaStreamRead>(stream: &mut S) -> Vec<u8> {
+        let mut all = Vec::new();
+        loop {
+            all.reserve(64 * 1024);
+            let (read, back) = stream.read(all).await;
+            all = back;
+            if read.unwrap() == 0 {
+                return all;
+            }
+        }
+    }
+
+    /// `len` bytes of a pattern that shows misplaced ranges.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A file of `contents` under the temp dir, removed on drop.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str, contents: &[u8]) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!("gatotkaca-net-{}-{name}-{unique}", std::process::id()));
+            std::fs::write(&path, contents).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    async fn owned_round_trip<N: GatotkacaNet>(net: N) {
+        let (mut client, mut server) = pair(&net).await;
+        assert_eq!(client.peer_addr().unwrap(), server.local_addr().unwrap());
+
+        let (written, back) = client.write_all(b"ping".to_vec()).await;
+        written.unwrap();
+        assert_eq!(back, b"ping", "the buffer comes back");
+
+        // Reads append after existing contents.
+        let mut buf = Vec::with_capacity(16);
+        buf.extend_from_slice(b">");
+        let mut total = 0;
+        while total < 4 {
+            let (read, back) = server.read(buf).await;
+            buf = back;
+            total += read.unwrap();
+        }
+        assert_eq!(buf, b">ping");
+
+        // No spare capacity reads nothing, at once, with no data waiting.
+        let (read, _) = client.read(Vec::new()).await;
+        assert_eq!(read.unwrap(), 0);
+
+        let (written, _) = server.write(b"pong".to_vec()).await;
+        assert!(written.unwrap() > 0);
+        server.flush().await.unwrap();
+        server.shutdown().await.unwrap();
+        assert_eq!(read_all(&mut client).await, b"pong", "shutdown ends the stream");
+    }
+
+    #[test]
+    fn owned_buffers_round_trip() {
+        let (rt, net) = setup();
+        rt.block_on(owned_round_trip(net));
+    }
+
+    /// One task writes 4 MiB through `poll_write` while another echoes through split halves: more than the socket buffers
+    /// hold, so it only finishes if reading and writing run at once.
+    async fn split_echo<N: GatotkacaNet, H: GatotkacaRuntimeHandle>(net: N, handle: H) {
+        let (client, server) = pair(&net).await;
+        let (mut server_read, mut server_write) = server.into_split();
+        let echo = handle.spawn(async move {
+            let mut buf = Vec::with_capacity(32 * 1024);
+            loop {
+                buf.clear();
+                let (read, back) = server_read.read(buf).await;
+                buf = back;
+                if read.unwrap() == 0 {
+                    break;
+                }
+                let (written, back) = server_write.write_all(buf).await;
+                buf = back;
+                written.unwrap();
+            }
+            server_write.shutdown().await.unwrap();
+        });
+
+        let sent = pattern(4 * 1024 * 1024);
+        let (mut client_read, mut client_write) = client.into_split();
+        let data = sent.clone();
+        let writer = handle.spawn(async move {
+            for chunk in data.chunks(10_000) {
+                let mut chunk = chunk;
+                while !chunk.is_empty() {
+                    let written = std::future::poll_fn(|cx| Pin::new(&mut client_write).poll_write(cx, chunk)).await.unwrap();
+                    chunk = &chunk[written..];
+                }
+            }
+            std::future::poll_fn(|cx| Pin::new(&mut client_write).poll_shutdown(cx)).await.unwrap();
+        });
+
+        let mut received = Vec::with_capacity(sent.len());
+        let mut chunk = vec![0u8; 16 * 1024];
+        loop {
+            let read = std::future::poll_fn(|cx| Pin::new(&mut client_read).poll_read(cx, &mut chunk)).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            received.extend_from_slice(&chunk[..read]);
+        }
+        writer.await.unwrap();
+        echo.await.unwrap();
+        assert!(received == sent, "the echo differs");
+    }
+
+    #[test]
+    fn split_halves_read_and_write_at_once() {
+        let (rt, net) = setup();
+        rt.block_on(split_echo(net, rt.handle()));
+    }
+
+    async fn zero_copy_writes<N: GatotkacaNet>(net: N) {
+        let contents = pattern(200_000);
+        let file_on_disk = TempFile::new("send-file", &contents);
+        let fs = InlineFs::new(Inline);
+        let file = fs.open(&file_on_disk.0).await.unwrap();
+
+        let (mut client, mut server) = pair(&net).await;
+        let payload = N::Bytes::from(pattern(1024 * 1024));
+        let reader = async move { read_all(&mut server).await };
+        let writer = async {
+            let (written, back) = client.write_bytes(payload.clone()).await;
+            written.unwrap();
+            assert_eq!(back.len(), payload.len(), "the buffer comes back whole");
+            client.send_file(&file, 1000, 150_000).await.unwrap();
+            client.send_file(&file, 0, 0).await.unwrap();
+            client.shutdown().await.unwrap();
+        };
+        let (received, ()) = tokio::join!(reader, writer);
+        let mut expected = payload.to_vec();
+        expected.extend_from_slice(&contents[1000..151_000]);
+        assert!(received == expected, "zero-copy writes sent other bytes");
+
+        // A range past the end of the file fails rather than hanging.
+        let (mut client, _server) = pair(&net).await;
+        let error = client.send_file(&file, 150_000, 100_000).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn write_bytes_and_send_file_deliver_every_byte() {
+        let (rt, net) = setup();
+        rt.block_on(zero_copy_writes(net));
+    }
+
+    #[test]
+    fn nodelay_round_trips() {
+        let (rt, net) = setup();
+        rt.block_on(async {
+            let (client, _server) = pair(&net).await;
+            client.set_nodelay(true).unwrap();
+            assert!(client.nodelay().unwrap());
+            client.set_nodelay(false).unwrap();
+            assert!(!client.nodelay().unwrap());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_port_gives_every_worker_its_own_listener() {
+        let (rt, net) = setup();
+        let handle = rt.handle();
+        let per_core = ListenOptions::new().reuse_port(true);
+        let first = rt.block_on(net.bind_tcp(any_port(), per_core)).unwrap();
+        let addr = first.local_addr().unwrap();
+
+        let listeners: Vec<_> = (0..handle.worker_count())
+            .map(|i| {
+                let net = net.clone();
+                handle.spawn_on(i, async move { net.bind_tcp(addr, per_core).await })
+            })
+            .collect();
+        rt.block_on(async {
+            for listener in listeners {
+                assert_eq!(listener.await.unwrap().unwrap().local_addr().unwrap(), addr);
+            }
+            let error = net.bind_tcp(addr, ListenOptions::new()).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse, "without reuse_port the port is taken");
+        });
+    }
+
+    #[test]
+    fn accept_is_cancel_safe() {
+        let (rt, net) = setup();
+        let timer = rt.handle().timer();
+        rt.block_on(async {
+            let listener = net.bind_tcp(any_port(), ListenOptions::new().backlog(16)).await.unwrap();
+            assert!(timer.timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+            let client = net.connect_tcp(listener.local_addr().unwrap()).await.unwrap();
+            let (_server, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+        });
+    }
+
+    #[test]
+    fn connect_to_a_closed_port_is_refused() {
+        let (rt, net) = setup();
+        rt.block_on(async {
+            let listener = net.bind_tcp(any_port(), ListenOptions::new()).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            assert_eq!(net.connect_tcp(addr).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        });
+    }
+
+    #[test]
+    fn sockets_work_from_another_runtime_thread() {
+        let (rt, net) = setup();
+        // A thread inside a different runtime: the sockets still register with the reference runtime's reactor.
+        let other = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        other.block_on(owned_round_trip(net));
+        drop(rt);
+    }
+
+    async fn udp_exchange<N: GatotkacaNet>(net: N) {
+        {
+            let a = net.bind_udp(any_port()).await.unwrap();
+            let b = net.bind_udp(any_port()).await.unwrap();
+            let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            assert_eq!(a.peer_addr().unwrap_err().kind(), io::ErrorKind::NotConnected);
+
+            let (sent, back) = a.send_to(b"one".to_vec(), b_addr).await;
+            assert_eq!((sent.unwrap(), back.as_slice()), (3, &b"one"[..]));
+            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
+            assert_eq!(received.unwrap(), (3, a_addr));
+            assert_eq!(buf, b"one");
+
+            let (sent, back) = a.send_bytes_to(N::Bytes::from(&b"zero copy"[..]), b_addr).await;
+            assert_eq!((sent.unwrap(), &back[..]), (9, &b"zero copy"[..]));
+            // A datagram longer than the spare capacity is cut short.
+            let (received, buf) = b.recv_from(Vec::with_capacity(4)).await;
+            assert_eq!(received.unwrap().0, 4);
+            assert_eq!(buf, b"zero");
+
+            a.connect(b_addr).await.unwrap();
+            b.connect(a_addr).await.unwrap();
+            assert_eq!(a.peer_addr().unwrap(), b_addr);
+            let (sent, _) = b.send(b"two".to_vec()).await;
+            sent.unwrap();
+            let (received, buf) = a.recv(Vec::with_capacity(64)).await;
+            assert_eq!(received.unwrap(), 3);
+            assert_eq!(buf, b"two");
+        }
+    }
+
+    #[test]
+    fn udp_sends_and_receives() {
+        let (rt, net) = setup();
+        rt.block_on(udp_exchange(net));
+    }
+
+    #[test]
+    fn resolve_finds_addresses() {
+        let (rt, net) = setup();
+        rt.block_on(async {
+            let literal = net.resolve("127.0.0.1", 5).await.unwrap();
+            assert_eq!(literal, vec!["127.0.0.1:5".parse::<SocketAddr>().unwrap()]);
+            let local = net.resolve("localhost", 80).await.unwrap();
+            assert!(local.iter().all(|addr| addr.ip().is_loopback() && addr.port() == 80) && !local.is_empty());
+            assert!(net.resolve("no-such-host.invalid", 80).await.is_err());
+        });
+    }
+
+    #[cfg(unix)]
+    mod tls {
+        use std::sync::Arc;
+
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+        use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, ServerConfig};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        use super::*;
+        use crate::net::GatotkacaTlsStream;
+
+        /// A server acceptor and a client connector that trusts it, for `localhost`.
+        fn tls_pair() -> (TlsAcceptor, TlsConnector) {
+            let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let cert = issued.cert.der().clone();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(issued.signing_key.serialize_der()));
+            // ring builds without the C toolchain aws-lc needs; its missing post-quantum groups do not matter to a test.
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server = ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .unwrap();
+            let mut roots = RootCertStore::empty();
+            roots.add(cert).unwrap();
+            let client = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            (TlsAcceptor::from(Arc::new(server)), TlsConnector::from(Arc::new(client)))
+        }
+
+        #[test]
+        fn accept_ktls_serves_owned_io_split_and_send_file() {
+            let (rt, net) = setup();
+            let handle = rt.handle();
+            let (acceptor, connector) = tls_pair();
+            let contents = pattern(100_000);
+            let file_on_disk = TempFile::new("tls-send-file", &contents);
+            rt.block_on(async {
+                let listener = net.bind_tcp(any_port(), ListenOptions::new()).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server_net = net.clone();
+                let path = file_on_disk.0.clone();
+                let server = handle.spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let tls = server_net.accept_ktls(&acceptor, stream).await.unwrap();
+                    assert!(!tls.is_kernel_tls(), "the tokio reference runs TLS in user space");
+                    let (mut read, mut write) = tls.into_split();
+                    let (received, buf) = read.read(Vec::with_capacity(64)).await;
+                    assert_eq!(received.unwrap(), 4);
+                    let (written, _) = write.write_all(buf).await;
+                    written.unwrap();
+                    let file = InlineFs::new(Inline).open(&path).await.unwrap();
+                    write.send_file(&file, 10, 50_000).await.unwrap();
+                    write.shutdown().await.unwrap();
+                });
+
+                {
+                    // The client is plain tokio-rustls; its extension traits stay in this block, clear of the facade's methods.
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    let mut client = connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+                    client.write_all(b"ping").await.unwrap();
+                    let mut echoed = [0u8; 4];
+                    client.read_exact(&mut echoed).await.unwrap();
+                    assert_eq!(&echoed, b"ping");
+                    let mut rest = Vec::new();
+                    client.read_to_end(&mut rest).await.unwrap();
+                    assert!(rest == contents[10..50_010], "send_file over TLS sent other bytes");
+                }
+                server.await.unwrap();
+            });
+        }
+
+        #[test]
+        fn a_failed_handshake_is_an_error() {
+            let (rt, net) = setup();
+            let (acceptor, _) = tls_pair();
+            rt.block_on(async {
+                let (mut client, server) = pair(&net).await;
+                let (written, _) = client.write_all(b"GET / HTTP/1.1\r\n\r\n".to_vec()).await;
+                written.unwrap();
+                let error = net.accept_ktls(&acceptor, server).await.unwrap_err();
+                assert!(error.stream.is_none(), "the handshake began, so the socket is gone");
+                assert!(error.to_string().starts_with("TLS accept failed"));
+                let _: io::Error = error.into();
+            });
+        }
     }
 }

@@ -15,8 +15,8 @@ thread-per-core runtime gives the most throughput.
 This crate makes the **whole gatotkaca runtime model uniform**. Whichever executor runs underneath, code that uses gatotkaca
 has the same:
 
-- **shape:** one set of traits for running, spawning, timing, cancelling, signalling, waiting for I/O readiness, filesystem
-  access and task-local state;
+- **shape:** one set of traits for running, spawning (anywhere or on a chosen worker), timing, cancelling, signalling, waiting
+  for I/O readiness, filesystem access, networking (TCP, UDP, TLS) and task-local state;
 - **flow:** install once, enter with `block_on`, fan out through a handle, shut down gracefully;
 - **execution path:** the same rules for panics, cancellation, missed timer ticks, shutdown order and signal handling.
 
@@ -31,7 +31,7 @@ than object-safe, so the executor is known at compile time and calls go straight
 
 ```toml
 [dependencies]
-adaptif-gatotkaca-runtime = "0.3"
+adaptif-gatotkaca-runtime = "0.4"
 ```
 
 You also need an implementation crate that provides a concrete runtime.
@@ -74,22 +74,28 @@ rt::get().shutdown(Some(Duration::from_secs(10)));
 
 ```text
 install ──▶ block_on (host thread) ──▶ handle ──┬─ spawn / spawn_local / spawn_blocking / block_in_place
-                                                ├─ timer: sleep, timeout, interval, run_after, run_every
+                                                ├─ placement: worker_count, current_worker, spawn_on, spawn_local_on
+                                                ├─ budget: consume_budget, has_budget_remaining, unconstrained
+                                                ├─ timer: sleep, timeout, interval, run_after, run_every, deadline
                                                 ├─ signals: listen, ctrl_c
                                                 ├─ readiness: register a raw fd / socket, then readable, writable, clear_*
                                                 └─ shutdown_token
+standalone, chosen next to the runtime:  fs (std::fs, owned buffers)  ·  net (TCP, UDP, TLS, zero-copy sends)
 shutdown: refuse new work ─▶ cancel shutdown token ─▶ wait up to timeout ─▶ abort the rest
 ```
 
 | Module | Provides |
 |---|---|
 | `runtime` | `OwnedRuntime`, `GatotkacaRuntime`, `GatotkacaRuntimeHandle`, `GatotkacaJoinHandle`, `ShutdownResult` |
-| `timers` | `GatotkacaTimer`, `GatotkacaInterval`, `GatotkacaTimerTask` |
+| `timers` | `GatotkacaTimer`, `GatotkacaInterval`, `GatotkacaTimerTask`, `GatotkacaDeadline`, `DeadlineTimeout`, `DeadlineElapsed` |
 | `cancellation` | `GatotkacaCancellationToken` |
 | `signals` | `Signal`, `GatotkacaSignals`, `GatotkacaSignalListener` |
 | `readiness` | `RawSource`, `GatotkacaReadiness`, `GatotkacaRegistration` |
 | `task_local` | `GatotkacaTaskLocal` |
-| `fs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions`: `std::fs`, asynchronous, with owned buffers; standalone from the handle |
+| `fs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions`: `std::fs`, asynchronous, with owned buffers and zero-copy positional reads; standalone from the handle |
+| `net` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream` (+ `Read` / `Write` halves), `GatotkacaTcpStream`, `GatotkacaTlsStream`, `GatotkacaUdpSocket`, `ListenOptions`, `KtlsAcceptError`: sockets with poll-based and owned-buffer I/O, zero-copy sends and kernel TLS; standalone from the handle |
+| `io` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits |
+| `bytes` | `GatotkacaBytes`: the interface of `bytes::Bytes`, so zero-copy buffers need no dependency |
 | crate root | `declare_runtime!` |
 
 Guarantees every implementation provides:
@@ -101,6 +107,32 @@ Guarantees every implementation provides:
 - After shutdown begins, new work is refused and its join handle resolves to a cancellation error.
 - Readiness is level-triggered, whatever the executor polls with: a wait resolves at once until the caller, having seen
   `WouldBlock`, clears it, and clearing never loses a wake-up.
+- `spawn_local_on(i, ..)` runs on worker `i` exactly; `spawn_on(i, ..)` is a placement hint that thread-per-core executors
+  honour and work-stealing ones may not.
+- Zero-copy calls give the same results everywhere: where the executor cannot hand pages to the kernel, it copies.
+
+## Networking and zero copy
+
+`net` is chosen next to the runtime, like `fs`. Streams offer both styles: tokio-style `poll_read` / `poll_write` for
+protocol stacks, and owned buffers (`read(Vec)`, `write_all(Vec)`, which return the buffer) for completion-based executors.
+The zero-copy calls take shared buffers (`GatotkacaBytes`) or a file:
+
+```rust,ignore
+use adaptif_gatotkaca_runtime::fs::GatotkacaFile;
+use adaptif_gatotkaca_runtime::net::{GatotkacaNet, GatotkacaStreamWrite};
+
+// A file chunk, possibly read into a registered buffer, sent with `SEND_ZC`; then a range spliced from the page cache.
+let chunk = file.read_bytes_at(64 * 1024, 0).await?;
+stream.write_bytes(chunk).await.0?;
+stream.send_file(&file, 64 * 1024, rest).await?;
+```
+
+On monoio these use io_uring's `SEND_ZC`, registered buffers and splice, and `accept_ktls` hands the record layer to the
+kernel. On tokio they copy and TLS runs in user space. The code is the same. A file and a socket that exchange buffers must
+agree on the buffer type: `N: GatotkacaNet<Bytes = <F::File as GatotkacaFile>::Bytes>`.
+
+For one listener per worker on a thread-per-core runtime, bind with `ListenOptions::new().reuse_port(true)` from
+`spawn_on(i, ..)` for every `i` in `0..worker_count()`.
 
 ## Waiting for readiness
 
@@ -168,8 +200,8 @@ cargo test
 cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
-tokio, tokio-util and (on unix) libc are dev-dependencies only. The tests implement every trait on tokio to prove the
-interface fits a real executor; readiness is implemented there on unix only.
+tokio, tokio-util, bytes and (on unix) libc, tokio-rustls and rcgen are dev-dependencies only. The tests implement every trait
+on tokio to prove the interface fits a real executor; readiness and TLS are implemented there on unix only.
 
 ## License
 

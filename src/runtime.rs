@@ -103,6 +103,9 @@ pub trait GatotkacaRuntimeHandle: Clone + Send + Sync + 'static {
     /// The readiness source this runtime hands out.
     type Readiness: GatotkacaReadiness;
 
+    /// The future returned by [`unconstrained`](Self::unconstrained). It is `Send` when `F` is, for a concrete handle.
+    type Unconstrained<F: Future>: Future<Output = F::Output>;
+
     /// Spawns `future` on the underlying runtime.
     fn spawn<F>(&self, future: F) -> Self::JoinHandle<F::Output>
     where
@@ -131,6 +134,65 @@ pub trait GatotkacaRuntimeHandle: Clone + Send + Sync + 'static {
         Fut: Future + 'static,
         Fut::Output: Send + 'static;
 
+    /// The number of workers, so the valid indices of [`spawn_on`](Self::spawn_on) and
+    /// [`spawn_local_on`](Self::spawn_local_on) are `0..worker_count()`. At least 1, and fixed for the runtime's life.
+    ///
+    /// On a thread-per-core executor a worker is a core with its own ring or reactor; on a work-stealing pool it is one of its
+    /// threads.
+    fn worker_count(&self) -> usize;
+
+    /// The index of the worker the caller runs on, or `None` outside this runtime's workers (a host thread in
+    /// [`block_on`](OwnedRuntime::block_on), the blocking pool).
+    ///
+    /// Inside [`spawn_local_on(i, ..)`](Self::spawn_local_on) work it is `Some(i)`. Elsewhere it may change across an
+    /// `.await` on an executor that moves tasks between threads.
+    fn current_worker(&self) -> Option<usize>;
+
+    /// Spawns `future` with a preference for worker `i`. Everything else is as for [`spawn`](Self::spawn).
+    ///
+    /// A **hint**: a thread-per-core executor runs the future on worker `i` for its whole life; an executor without placement
+    /// (a work-stealing pool) may run it anywhere. For work that must stay on one worker, use
+    /// [`spawn_local_on`](Self::spawn_local_on). A typical use is one listener per worker:
+    /// [`ListenOptions::reuse_port`](crate::net::ListenOptions::reuse_port) on every `i` in `0..worker_count()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= worker_count()`.
+    fn spawn_on<F>(&self, i: usize, future: F) -> Self::JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static;
+
+    /// Spawns a future that is not `Send` on worker `i`, exactly: `make` runs there to build it, and the future is polled and
+    /// dropped only there. Every call with the same `i` lands on the same thread, and different indices on different threads,
+    /// so per-worker state (a thread-local cache, a listener) set up by one call is seen by the next. Everything else is as for
+    /// [`spawn_local`](Self::spawn_local).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= worker_count()`.
+    fn spawn_local_on<M, Fut>(&self, i: usize, make: M) -> Self::JoinHandle<Fut::Output>
+    where
+        M: FnOnce() -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static;
+
+    /// Takes one unit of the current task's cooperative budget, yielding to the scheduler first if it is used up.
+    ///
+    /// Executors give each task poll a budget of operations so one busy task cannot starve the others on its worker; their
+    /// own I/O and timers draw from it. Call this in a loop that does work the executor does not see (CPU work, or polling
+    /// something already ready) to take part. Where there is no budget (outside a task, or an executor without one) it
+    /// completes at once.
+    fn consume_budget(&self) -> impl Future<Output = ()> + Send + 'static;
+
+    /// Whether the current task has budget left. `true` where there is no budget. A combinator can use it to tell whether
+    /// its inner future, rather than itself, used the budget up.
+    fn has_budget_remaining(&self) -> bool;
+
+    /// Runs `future` without the cooperative budget: its operations never yield to the scheduler because the budget ran out.
+    /// For short sections that must not be preempted; a long one starves the other tasks on its worker.
+    fn unconstrained<F: Future>(&self, future: F) -> Self::Unconstrained<F>;
+
     /// Runs blocking `work` inside a task without stalling the other tasks on this worker.
     ///
     /// Use it in place of [`OwnedRuntime::block_on`] when already inside the runtime. How the worker is freed is up to the
@@ -155,7 +217,8 @@ pub trait GatotkacaRuntimeHandle: Clone + Send + Sync + 'static {
     fn shutdown_token(&self) -> Self::CancellationToken;
 }
 
-/// Control over a spawned task, from [`GatotkacaRuntimeHandle::spawn`], [`GatotkacaRuntimeHandle::spawn_local`] or
+/// Control over a spawned task, from [`GatotkacaRuntimeHandle::spawn`], [`GatotkacaRuntimeHandle::spawn_on`],
+/// [`GatotkacaRuntimeHandle::spawn_local`], [`GatotkacaRuntimeHandle::spawn_local_on`] or
 /// [`GatotkacaRuntimeHandle::spawn_blocking`].
 ///
 /// Dropping it detaches the task; it does not cancel it.

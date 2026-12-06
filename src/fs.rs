@@ -71,6 +71,8 @@ use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::bytes::GatotkacaBytes;
+
 /// Asynchronous filesystem operations: the free functions of [`std::fs`], plus opening files.
 ///
 /// Cheap to clone; clones share whatever state the implementation keeps. Every method works from any thread.
@@ -166,6 +168,56 @@ pub trait GatotkacaFs: Clone + Send + Sync + 'static {
 /// Dropping it closes the file. An implementation may close in the background, so errors on close are not reported; call
 /// [`sync_all`](Self::sync_all) first when they matter.
 pub trait GatotkacaFile: Send + Sync + 'static + Sized {
+    /// The shared byte buffer of [`read_bytes_at`](Self::read_bytes_at) and [`write_bytes_at`](Self::write_bytes_at). See
+    /// [`bytes`](crate::bytes).
+    type Bytes: GatotkacaBytes;
+
+    /// Reads up to `len` bytes at `offset` into a new shared buffer, reading again after a short read until it has `len` bytes
+    /// or reaches end of file. Fewer than `len` means end of file; none means `offset` is at or past it.
+    ///
+    /// The zero-copy read: an implementation may read straight into memory the kernel can send from without a copy (an
+    /// io_uring registered buffer), so the result can go to a socket's
+    /// [`write_bytes`](crate::net::GatotkacaStreamWrite::write_bytes) as is. Positional, like [`read_at`](Self::read_at): the
+    /// cursor is neither used nor moved.
+    ///
+    /// The default reads with [`read_at`](Self::read_at) into a `Vec` and converts it.
+    fn read_bytes_at(&self, len: usize, offset: u64) -> impl Future<Output = io::Result<Self::Bytes>> + Send {
+        async move {
+            let mut buf = Vec::with_capacity(len);
+            while buf.len() < len {
+                let at = offset + buf.len() as u64;
+                let (read, back) = self.read_at(buf, at).await;
+                buf = back;
+                if read? == 0 {
+                    break;
+                }
+            }
+            Ok(Self::Bytes::from(buf))
+        }
+    }
+
+    /// Writes all of `buf` at `offset`, letting the kernel read from the buffer directly where it can. The buffer comes back on
+    /// success and on error. Positional, like [`write_all_at`](Self::write_all_at).
+    ///
+    /// The default copies `buf` into a `Vec` for [`write_all_at`](Self::write_all_at).
+    fn write_bytes_at(&self, buf: Self::Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, Self::Bytes)> + Send {
+        async move {
+            let (result, _) = self.write_all_at(buf.to_vec(), offset).await;
+            (result, buf)
+        }
+    }
+
+    /// The open file's descriptor, for implementations of other traits that hand it to the kernel (a socket's
+    /// [`send_file`](crate::net::GatotkacaStreamWrite::send_file) splicing from it). `None` if the file has none; callers then
+    /// fall back to reading it. The default is `None`.
+    ///
+    /// The descriptor stays open while the borrow lasts. A caller that needs it past that (an operation the kernel still runs
+    /// after its future is dropped) duplicates it.
+    #[cfg(unix)]
+    fn as_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
+
     /// Reads into `buf`'s spare capacity at `offset`, returning the count read; `0` at end of file. See
     /// [`std::os::unix::fs::FileExt::read_at`].
     fn read_at(&self, buf: Vec<u8>, offset: u64) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send;

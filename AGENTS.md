@@ -26,15 +26,20 @@ source of truth; this file is the map.
 |---|---|
 | `src/lib.rs` | Crate docs and module list. Keep it thin. |
 | `src/runtime.rs` | `OwnedRuntime`, `GatotkacaRuntime<R>`, `ShutdownResult`, `GatotkacaRuntimeHandle`, `GatotkacaJoinHandle` |
-| `src/timers.rs` | `GatotkacaTimer`, `GatotkacaInterval`, `GatotkacaTimerTask` |
+| `src/timers.rs` | `GatotkacaTimer`, `GatotkacaInterval`, `GatotkacaTimerTask`, `GatotkacaDeadline`, `DeadlineTimeout`, `DeadlineElapsed` |
 | `src/cancellation.rs` | `GatotkacaCancellationToken` |
 | `src/signals.rs` | `Signal`, `GatotkacaSignals`, `GatotkacaSignalListener` |
 | `src/readiness.rs` | `RawSource`, `GatotkacaReadiness`, `GatotkacaRegistration` (the level contract is in its module docs) |
 | `src/task_local.rs` | `GatotkacaTaskLocal` |
 | `src/fs.rs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions` (buffer and cancellation contract in its module docs) |
+| `src/net.rs` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStreamRead`, `GatotkacaStreamWrite`, `GatotkacaStream`, `GatotkacaTcpStream`, `GatotkacaTlsStream`, `GatotkacaUdpSocket`, `ListenOptions`, `KtlsAcceptError` (two I/O styles and the zero-copy rule in its module docs) |
+| `src/io.rs` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits over `&mut [u8]` |
+| `src/bytes.rs` | `GatotkacaBytes`: the interface of `bytes::Bytes`, as a trait |
 | `src/macros.rs` | `declare_runtime!`, the typed process-wide singleton |
 | `src/tests/tokio_impl.rs` | **Reference implementation** of every trait on tokio. Read it first when implementing. |
 | `src/tests/fs_impl.rs` | **Reference `fs` implementation**: `std::fs` through an `Offload` strategy, on tokio's blocking pool (`TokioFs`) or inline (`InlineFs`) |
+| `src/tests/net_impl.rs` | **Reference `net` implementation**: `TokioNet` over tokio sockets; TLS through tokio-rustls (unix) |
+| `src/tests/bytes_impl.rs` | `GatotkacaBytes` for `bytes::Bytes` |
 | `src/tests.rs` | Behaviour tests against the reference implementation |
 
 ## How the pieces connect
@@ -42,8 +47,11 @@ source of truth; this file is the map.
 ```text
 OwnedRuntime ──handle()──▶ GatotkacaRuntimeHandle ──spawn()──────────▶ JoinHandle<T>: GatotkacaJoinHandle
    │                          ├─spawn_local(make)──▶ JoinHandle<T> (future built and polled on one pinned thread)
+   │                          ├─spawn_on(i) / spawn_local_on(i)──▶ JoinHandle<T> (placement: hint / exact)
+   │                          ├─worker_count / current_worker / consume_budget / unconstrained
    │                          ├─timer()──────▶ GatotkacaTimer ──run_after / run_every──▶ TimerTask
    │                          │                                ──interval()───────────▶ Interval
+   │                          │                                ──deadline()───────────▶ Deadline ──timeout()──▶ DeadlineTimeout
    │                          ├─signals()────▶ GatotkacaSignals ──listen()─────────────▶ Listener
    │                          ├─readiness()──▶ GatotkacaReadiness ──register(raw)──────▶ Registration: readable / writable / clear_*
    │                          └─shutdown_token()──▶ GatotkacaCancellationToken
@@ -51,9 +59,15 @@ OwnedRuntime ──handle()──▶ GatotkacaRuntimeHandle ──spawn()──�
 
 GatotkacaTaskLocal stands alone: keys are statics the implementation declares.
 GatotkacaFs stands alone too: chosen separately from the handle, so any runtime can pair with any filesystem.
-   GatotkacaFs ──open / create / open_with──▶ File: positional (&self) + cursor (&mut self)
+   GatotkacaFs ──open / create / open_with──▶ File: positional (&self) + cursor (&mut self) + read_bytes_at / write_bytes_at
                ├─read_dir──▶ ReadDir ──next_entry──▶ DirEntry
                └─read / write / copy / rename / remove_* / create_dir* / metadata / … (all of std::fs)
+GatotkacaNet stands alone the same way.
+   GatotkacaNet ──bind_tcp──▶ TcpListener ──accept──▶ TcpStream: poll + owned I/O, write_bytes, send_file, into_split
+                ├─connect_tcp──▶ TcpStream ──accept_ktls(acceptor)──▶ TlsStream (kernel TLS where possible)
+                ├─bind_udp──▶ UdpSocket: send_to / recv_from / send / recv / send_bytes_to
+                └─resolve
+Zero-copy buffers are GatotkacaBytes; a file and a socket that exchange them share one Bytes type.
 ```
 
 Execution flow, the same on every executor:
@@ -82,7 +96,11 @@ Define these types, usually in your own crate:
 | signals, listener | `GatotkacaSignals`, `GatotkacaSignalListener` | `TokioSignals`, `TokioSignalListener` |
 | task-local key | `GatotkacaTaskLocal` | `tokio::task::LocalKey<T>` |
 | readiness, registration | `GatotkacaReadiness`, `GatotkacaRegistration` | `TokioReadiness`, `TokioRegistration` (`AsyncFd` over a borrowed fd, unix only) |
+| deadline | `GatotkacaDeadline` | `TokioDeadline` (one boxed `Sleep`, reset on arm) |
+| unconstrained future | `Future` (`GatotkacaRuntimeHandle::Unconstrained<F>`) | `tokio::task::coop::Unconstrained<F>` |
 | filesystem (optional, standalone) | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry` | `StdFs<X>`, `StdFile<X>`, … in `fs_impl.rs` |
+| shared bytes | `GatotkacaBytes` | `bytes::Bytes` (`bytes_impl.rs`) |
+| networking (optional, standalone) | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream*`, `GatotkacaTcpStream`, `GatotkacaTlsStream`, `GatotkacaUdpSocket` | `TokioNet` in `net_impl.rs`; tokio's own socket types implement the traits |
 
 ### Behaviour every implementation must provide
 
@@ -107,6 +125,16 @@ Consumers rely on these, so every executor has to behave the same way. The tests
 - `block_in_place` frees the worker if it can, or runs the work in place. It never panics, including inside a local task.
 - `shutdown_token()` returns a **child** of the root token, so cancelling it never shuts the runtime down.
 
+**Placement and budget**
+- `worker_count()` is at least 1 and fixed; `spawn_on` / `spawn_local_on` panic for `i >= worker_count()`.
+- `spawn_local_on(i, make)` is **exact**: `make` runs on worker `i`, and the future is polled and dropped only there. Each index
+  is one thread, and different indices are different threads. The reference passes the index to tokio-util
+  `spawn_pinned_by_idx`, with one pool thread per worker; its `spawn_local` picks an index round robin.
+- `spawn_on(i, future)` is a **hint**: thread-per-core executors run the future on worker `i`; tokio runs it anywhere.
+- `current_worker()` is `Some(i)` inside `spawn_local_on(i)` work, `None` on host and blocking-pool threads.
+- `consume_budget` yields once the task's budget is used up, so a busy loop lets other tasks on its worker run;
+  `unconstrained` lifts the budget; `has_budget_remaining` is `true` where there is no budget.
+
 **Timers**
 - `timer()`, `sleep`, `timeout` and `interval` work when called from any thread, not only inside a task. tokio does this by
   entering the handle's context in each constructor.
@@ -114,6 +142,10 @@ Consumers rely on these, so every executor has to behave the same way. The tests
 - `run_after` and `run_every` spawn through the handle, so shutdown tracks them. `run_every` first fires after one period. A
   panicking callback ends that timer only.
 - Dropping a timer task **cancels** it. `detach()` lets it run on.
+- `reset_immediately` / `reset_after` / `reset_at` move only the next tick; the period stays.
+- A deadline starts disarmed and is `Unpin`. `poll_expired` is `Pending` while disarmed, `Ready` once the armed expiry has
+  passed and on every poll after until re-armed or disarmed; expiry does not disarm. `timeout(after, f)` arms, polls `f`
+  first, and disarms when it resolves or is dropped. `DeadlineTimeout` lives in the facade, so it is `Send` whenever `f` is.
 
 **Cancellation**
 - Clones share state. Cancelling a parent cancels its children, but not the reverse. `cancelled()` owns its token (`'static`)
@@ -149,6 +181,21 @@ Consumers rely on these, so every executor has to behave the same way. The tests
   does). Cursor calls (`&mut self`) behave like `Read` / `Write` / `Seek` on a `File`. An implementation with no OS cursor
   (io_uring) keeps its own. `try_clone` shares cursor and lock.
 - Blocking calls (`lock`, large reads) must not stall other tasks unless the implementation is explicitly inline.
+
+**Networking** (full contract: `src/net.rs` module docs)
+- Standalone like `fs`; built by the implementation's constructor (the reference takes the runtime handle). Every method
+  works from any thread: the reference runs connect and resolve as runtime tasks and enters the handle for bind.
+- Streams implement the poll traits; owned-buffer and zero-copy methods have defaults over them. Owned reads fill spare
+  capacity, and no spare capacity returns `Ok(0)` at once. Writes write `buf[..]`. The buffer comes back on success and on error.
+- **Zero copy is an optimisation.** `write_bytes`, `send_file`, `send_bytes_to`, `read_bytes_at` / `write_bytes_at` give the
+  same results everywhere; tokio copies. An implementation that hands pages to the kernel keeps its own clone until the
+  zero-copy notification. `send_file` finds the descriptor through `GatotkacaFile::as_fd` and falls back to reading when it
+  is `None`; a file shorter than the range is `UnexpectedEof`.
+- `accept_ktls` runs the handshake; kernel TLS where possible, user-space TLS otherwise, the same stream type either way
+  (`is_kernel_tls` tells). `KtlsAcceptError::stream` is the untouched socket only if nothing was read or written.
+- `accept` is cancel-safe. `ListenOptions::reuse_port` is unix only (`Unsupported` elsewhere). `bind_tcp` sets
+  `SO_REUSEADDR` on unix, as std does.
+- UDP takes `&self`. A datagram longer than the spare capacity is truncated.
 
 **Task-locals**
 - Interface only: the implementation chooses how keys are declared and stored. `with` panics outside a scope, and `try_with`

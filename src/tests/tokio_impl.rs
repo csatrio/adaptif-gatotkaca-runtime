@@ -1,12 +1,16 @@
 //! A tokio implementation of every trait, to prove the interface maps onto a real executor.
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+use tokio::task::coop::Unconstrained;
 use tokio::task::futures::TaskLocalFuture;
 use tokio::task::{JoinError, JoinHandle, LocalKey};
 use tokio::time::{Interval, MissedTickBehavior, Sleep, Timeout, error::Elapsed};
@@ -18,15 +22,22 @@ use crate::readiness::{GatotkacaReadiness, GatotkacaRegistration, RawSource};
 use crate::runtime::{GatotkacaJoinHandle, GatotkacaRuntimeHandle, OwnedRuntime, ShutdownResult};
 use crate::signals::{GatotkacaSignalListener, GatotkacaSignals, Signal};
 use crate::task_local::GatotkacaTaskLocal;
-use crate::timers::{GatotkacaInterval, GatotkacaTimer, GatotkacaTimerTask};
+use crate::timers::{GatotkacaDeadline, GatotkacaInterval, GatotkacaTimer, GatotkacaTimerTask};
 
 /// State every handle shares, so shutdown can reach all spawned work.
 struct Shared {
     closed: AtomicBool,
     shutdown: CancellationToken,
     tracker: TaskTracker,
-    /// Threads for `spawn_local`, started on first use.
+    /// Threads for `spawn_local` and `spawn_local_on`, one per worker index, started on first use.
     local_pool: OnceLock<LocalPoolHandle>,
+    /// The next pool thread `spawn_local` picks, round robin.
+    next_local: AtomicUsize,
+}
+
+thread_local! {
+    /// The worker index of a local pool thread, set by the first `spawn_local_on` that runs there.
+    static LOCAL_WORKER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Aborts the pinned task when the tracked task that awaits it is aborted or dropped by shutdown.
@@ -54,6 +65,7 @@ impl OwnedRuntime for TokioRuntime {
             shutdown: CancellationToken::new(),
             tracker: TaskTracker::new(),
             local_pool: OnceLock::new(),
+            next_local: AtomicUsize::new(0),
         };
         let handle = TokioHandle { inner: runtime.handle().clone(), shared: Arc::new(shared) };
         Self { runtime: RwLock::new(Some(runtime)), handle }
@@ -101,6 +113,18 @@ pub struct TokioHandle {
     shared: Arc<Shared>,
 }
 
+impl TokioHandle {
+    /// The tokio handle underneath, for the reference `net`.
+    pub fn tokio(&self) -> &Handle {
+        &self.inner
+    }
+
+    fn check_worker(&self, i: usize) {
+        let count = GatotkacaRuntimeHandle::worker_count(self);
+        assert!(i < count, "no worker {i}: the runtime has {count}");
+    }
+}
+
 impl GatotkacaRuntimeHandle for TokioHandle {
     type JoinError = JoinError;
     type JoinHandle<T: Send + 'static> = JoinHandle<T>;
@@ -108,6 +132,7 @@ impl GatotkacaRuntimeHandle for TokioHandle {
     type Signals = TokioSignals;
     type CancellationToken = CancellationToken;
     type Readiness = TokioReadiness;
+    type Unconstrained<F: Future> = Unconstrained<F>;
 
     fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
@@ -137,13 +162,48 @@ impl GatotkacaRuntimeHandle for TokioHandle {
         Fut: Future + 'static,
         Fut::Output: Send + 'static,
     {
+        // Round robin rather than tokio-util's least-burdened choice, so every local task knows its worker index.
+        let i = self.shared.next_local.fetch_add(1, Ordering::Relaxed) % self.worker_count();
+        self.spawn_local_on(i, make)
+    }
+
+    fn worker_count(&self) -> usize {
+        self.inner.metrics().num_workers()
+    }
+
+    fn current_worker(&self) -> Option<usize> {
+        // A local pool thread runs its own current-thread runtime, where tokio would report `Some(0)`.
+        LOCAL_WORKER.get().or_else(tokio::runtime::worker_index)
+    }
+
+    fn spawn_on<F>(&self, i: usize, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        // tokio steals work between threads, so placement is only a hint: check the index, then spawn anywhere.
+        self.check_worker(i);
+        GatotkacaRuntimeHandle::spawn(self, future)
+    }
+
+    fn spawn_local_on<M, Fut>(&self, i: usize, make: M) -> JoinHandle<Fut::Output>
+    where
+        M: FnOnce() -> Fut + Send + 'static,
+        Fut: Future + 'static,
+        Fut::Output: Send + 'static,
+    {
+        self.check_worker(i);
         if self.shared.closed.load(Ordering::SeqCst) {
             return cancelled_task(&self.inner);
         }
-        let pool = self.shared.local_pool.get_or_init(|| LocalPoolHandle::new(2));
+        let pool = self.shared.local_pool.get_or_init(|| LocalPoolHandle::new(self.worker_count()));
+        let make = move || {
+            LOCAL_WORKER.set(Some(i));
+            make()
+        };
         // The pinned task runs on the pool's own runtime. A tracked task on this runtime awaits it, so shutdown waits for it,
         // and aborting or dropping that task aborts the pinned one.
-        let mut pinned = AbortOnDrop(pool.spawn_pinned(make));
+        let mut pinned = AbortOnDrop(pool.spawn_pinned_by_idx(make, i));
         self.shared.tracker.spawn_on(
             async move {
                 match (&mut pinned.0).await {
@@ -156,6 +216,18 @@ impl GatotkacaRuntimeHandle for TokioHandle {
             },
             &self.inner,
         )
+    }
+
+    fn consume_budget(&self) -> impl Future<Output = ()> + Send + 'static {
+        tokio::task::consume_budget()
+    }
+
+    fn has_budget_remaining(&self) -> bool {
+        tokio::task::coop::has_budget_remaining()
+    }
+
+    fn unconstrained<F: Future>(&self, future: F) -> Unconstrained<F> {
+        tokio::task::unconstrained(future)
     }
 
     fn block_in_place<F, T>(&self, work: F) -> T
@@ -211,6 +283,7 @@ impl GatotkacaTimer for TokioHandle {
     type Elapsed = Elapsed;
     type Interval = Interval;
     type TimerTask = TokioTimerTask;
+    type Deadline = TokioDeadline;
 
     fn sleep(&self, duration: Duration) -> Sleep {
         let _ctx = self.inner.enter();
@@ -236,6 +309,12 @@ impl GatotkacaTimer for TokioHandle {
         let mut ticks = tokio::time::interval(period);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ticks
+    }
+
+    fn deadline(&self) -> TokioDeadline {
+        // Disarmed, so the expiry is never looked at; 30 years keeps it clear of overflow, as tokio's own far future does.
+        let sleep = GatotkacaTimer::sleep(self, Duration::from_secs(86_400 * 365 * 30));
+        TokioDeadline { sleep: Box::pin(sleep), armed: false }
     }
 
     fn run_after<F>(&self, delay: Duration, callback: F) -> TokioTimerTask
@@ -274,8 +353,53 @@ impl GatotkacaInterval for Interval {
         Interval::reset(self);
     }
 
+    fn reset_immediately(&mut self) {
+        Interval::reset_immediately(self);
+    }
+
+    fn reset_after(&mut self, after: Duration) {
+        Interval::reset_after(self, after);
+    }
+
+    fn reset_at(&mut self, deadline: Instant) {
+        Interval::reset_at(self, deadline.into());
+    }
+
     fn period(&self) -> Duration {
         Interval::period(self)
+    }
+}
+
+/// One tokio `Sleep`, reset on each arm. Boxed once, so the deadline is `Unpin` and can live in a struct.
+pub struct TokioDeadline {
+    sleep: Pin<Box<Sleep>>,
+    armed: bool,
+}
+
+impl GatotkacaDeadline for TokioDeadline {
+    fn arm(&mut self, after: Duration) {
+        self.arm_at(Instant::now() + after);
+    }
+
+    fn arm_at(&mut self, deadline: Instant) {
+        self.sleep.as_mut().reset(deadline.into());
+        self.armed = true;
+    }
+
+    fn disarm(&mut self) {
+        // The sleep stays registered with its old expiry; a wake-up from it while disarmed is spurious, which is allowed.
+        self.armed = false;
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if !self.armed {
+            return Poll::Pending;
+        }
+        self.sleep.as_mut().poll(cx)
     }
 }
 

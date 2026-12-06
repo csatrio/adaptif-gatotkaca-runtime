@@ -5,6 +5,55 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+Brings the facade up to what the thread-per-core monoio engine (monoio-gatotkaca-zc and its tokio shim) offers, while tokio
+still implements every part. Breaking for implementors: `GatotkacaRuntimeHandle`, `GatotkacaTimer`, `GatotkacaInterval` and
+`GatotkacaFile` have new required items. Code that only calls the facade is unaffected. `net`, `io` and `bytes` are new.
+
+### Added
+
+- `bytes` module: `GatotkacaBytes`, the read-only interface of `bytes::Bytes` as a trait (`copy_from_slice`, `slice`,
+  `split_to`, `split_off`, `truncate`, plus `Deref<Target = [u8]>`, `From<Vec<u8>>`, `From<&'static [u8]>`). The crate keeps
+  no dependencies; implementations pick the type (`bytes::Bytes`, or their own over registered buffers).
+- `io` module: poll-based `GatotkacaAsyncRead` and `GatotkacaAsyncWrite` in the shape of tokio's traits, reading into
+  `&mut [u8]` (std has no stable `ReadBuf`).
+- `net` module, standalone like `fs`:
+  - `GatotkacaNet`: `bind_tcp` (with `ListenOptions`: `reuse_port` for one listener per worker, `backlog`), `connect_tcp`,
+    `bind_udp`, `resolve`, and `accept_ktls` (server TLS through an implementation-built `TlsAcceptor`; kernel TLS where
+    possible, user-space TLS otherwise, the same stream type either way; `KtlsAcceptError` hands back an untouched socket).
+  - Streams: `GatotkacaStreamRead` / `GatotkacaStreamWrite` combine the poll traits with owned-buffer `read`, `write`,
+    `write_all`, `flush`, `shutdown`, and zero-copy `write_bytes` (`SEND_ZC`) and `send_file` (splice; through kTLS the
+    kernel encrypts from the page cache). All have defaults over the poll methods, which copy. `GatotkacaStream` adds
+    `into_split`; `GatotkacaTcpStream` adds addresses and `TCP_NODELAY`; `GatotkacaTlsStream` adds `is_kernel_tls`.
+  - `GatotkacaTcpListener` (cancel-safe `accept`) and `GatotkacaUdpSocket` (owned `send_to`, `recv_from`, `send`, `recv`,
+    `connect`, and zero-copy `send_bytes_to`).
+  - Zero copy is an optimisation, never a contract: every implementation gives the same results, copying where the
+    platform cannot do better, so callers never branch.
+- `GatotkacaRuntimeHandle`:
+  - Placement: `worker_count`, `current_worker`, `spawn_on(i, future)` (a hint on executors without placement, exact on
+    thread-per-core ones) and `spawn_local_on(i, make)` (always exact). Both panic for `i >= worker_count()`.
+  - Cooperative budget: `consume_budget`, `has_budget_remaining`, and `unconstrained` with the associated type
+    `Unconstrained<F>`.
+- `GatotkacaTimer::deadline` and `GatotkacaDeadline`: one re-armable timer per connection (`arm`, `arm_at`, `disarm`,
+  `is_armed`, `poll_expired`, `expired`), with `timeout` returning the facade's `DeadlineTimeout` future (`Send` when the
+  wrapped future is; disarms when done or dropped) and `DeadlineElapsed` (converts to `io::ErrorKind::TimedOut`).
+- `GatotkacaInterval::reset_immediately`, `reset_after` and `reset_at`.
+- `GatotkacaFile`: associated type `Bytes`, zero-copy positional `read_bytes_at` (may read into a registered buffer) and
+  `write_bytes_at`, both with copying defaults, and `as_fd` (unix, default `None`) so a socket's `send_file` can splice.
+- Reference implementations in the tests: `TokioNet` (tokio sockets; TLS through tokio-rustls on unix), placement over
+  tokio-util `LocalPoolHandle::spawn_pinned_by_idx` with one pool thread per worker, the budget through `tokio::task::coop`,
+  and `TokioDeadline` over one reset `Sleep`. New dev-dependencies: `bytes`; on unix `tokio-rustls` and `rcgen` (ring).
+
+### Changed
+
+- The tokio reference's `spawn_local` picks pool threads round robin (was least-burdened), so every local task knows its
+  worker index. Its local pool now has one thread per runtime worker (was 2).
+
+### Fixed
+
+- `read_dir_is_cancel_safe` no longer fails when the blocking pool finishes the first fetch before it is dropped.
+
 ## [0.3.0] - 2026-11-26
 
 Breaking for implementors: `GatotkacaRuntimeHandle` has a new required method, `spawn_local`. Code that only calls the facade
@@ -88,6 +137,7 @@ unaffected.
 - `task_local` module: `GatotkacaTaskLocal`, an interface only; implementations choose how keys are stored.
 - A documented safety contract for thread-per-core runtimes that meet the `Send + Sync` bounds with `unsafe impl`.
 
+[0.4.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/releases/tag/v0.1.0

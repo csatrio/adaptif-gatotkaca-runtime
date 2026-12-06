@@ -306,8 +306,24 @@ fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     Ok(())
 }
 
-// Cursor calls use std's `Read`, `Write` and `Seek` for `&File`, so the OS keeps the cursor.
+// Cursor calls use std's `Read`, `Write` and `Seek` for `&File`, so the OS keeps the cursor. `read_bytes_at` keeps the
+// default (read into a `Vec`, then convert): std has no registered buffers to read into.
 impl<X: Offload> GatotkacaFile for StdFile<X> {
+    type Bytes = bytes::Bytes;
+
+    fn write_bytes_at(&self, buf: bytes::Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, bytes::Bytes)> + Send {
+        // Writes from the shared buffer itself, with no copy into a `Vec`: a clone goes to the call, the original comes back.
+        let data = buf.clone();
+        let call = self.call(move |file| pwrite_all(file, &data, offset));
+        async move { (call.await, buf) }
+    }
+
+    #[cfg(unix)]
+    fn as_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use std::os::fd::AsFd;
+        Some(self.file.as_fd())
+    }
+
     fn read_at(&self, buf: Vec<u8>, offset: u64) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send {
         self.with_buf(buf, move |file, buf| read_spare(buf, |spare| pread(file, spare, offset)))
     }
