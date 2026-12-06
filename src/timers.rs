@@ -72,17 +72,24 @@ pub trait GatotkacaInterval: Send + 'static {
     /// Completes at the next tick and returns the instant it was scheduled for.
     fn tick(&mut self) -> impl Future<Output = Instant> + Send + '_;
 
+    /// Moves the next tick to `deadline` (at once if it is past); later ticks follow one period apart from it. The other
+    /// resets are built on this one.
+    fn reset_at(&mut self, deadline: Instant);
+
     /// Restarts the period from now, so the next tick is one period away.
-    fn reset(&mut self);
+    fn reset(&mut self) {
+        self.reset_after(self.period());
+    }
 
     /// Makes the next tick complete at once; later ticks follow one period apart from it.
-    fn reset_immediately(&mut self);
+    fn reset_immediately(&mut self) {
+        self.reset_at(Instant::now());
+    }
 
     /// Moves the next tick to `after` from now; later ticks follow one period apart from it.
-    fn reset_after(&mut self, after: Duration);
-
-    /// Moves the next tick to `deadline` (at once if it is past); later ticks follow one period apart from it.
-    fn reset_at(&mut self, deadline: Instant);
+    fn reset_after(&mut self, after: Duration) {
+        self.reset_at(Instant::now() + after);
+    }
 
     /// The period between ticks.
     fn period(&self) -> Duration;

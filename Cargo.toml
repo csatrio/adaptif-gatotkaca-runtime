@@ -14,9 +14,10 @@ categories = ["asynchronous", "concurrency"]
 include = ["/src/**/*.rs", "/README.md", "/CHANGELOG.md", "/AGENTS.md", "/LICENSE-*", "/Cargo.toml"]
 
 [dependencies]
+# The shared buffer of the zero-copy calls; re-exported as `adaptif_gatotkaca_runtime::bytes`. 1.9 has `Bytes::from_owner`.
+bytes = "1.9"
 
 [dev-dependencies]
-bytes = "1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "signal", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 

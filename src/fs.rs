@@ -71,7 +71,7 @@ use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::bytes::GatotkacaBytes;
+use bytes::Bytes;
 
 /// Asynchronous filesystem operations: the free functions of [`std::fs`], plus opening files.
 ///
@@ -113,8 +113,9 @@ pub trait GatotkacaFs: Clone + Send + Sync + 'static {
 
     /// Writes `contents` as the whole file, creating or truncating it. See [`std::fs::write`].
     ///
-    /// `contents` is owned so a completion-based implementation can hand it to the kernel.
-    fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]> + Send + 'static) -> impl Future<Output = io::Result<()>> + Send;
+    /// `contents` is a shared buffer so a completion-based implementation can hand it to the kernel as is. A `Vec<u8>`, a
+    /// `String` or a `&'static` slice converts with no copy.
+    fn write(&self, path: impl AsRef<Path>, contents: impl Into<Bytes>) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Copies a file's contents and permissions, returning the number of bytes copied. See [`std::fs::copy`].
     fn copy(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> impl Future<Output = io::Result<u64>> + Send;
@@ -168,10 +169,6 @@ pub trait GatotkacaFs: Clone + Send + Sync + 'static {
 /// Dropping it closes the file. An implementation may close in the background, so errors on close are not reported; call
 /// [`sync_all`](Self::sync_all) first when they matter.
 pub trait GatotkacaFile: Send + Sync + 'static + Sized {
-    /// The shared byte buffer of [`read_bytes_at`](Self::read_bytes_at) and [`write_bytes_at`](Self::write_bytes_at). See
-    /// [`bytes`](crate::bytes).
-    type Bytes: GatotkacaBytes;
-
     /// Reads up to `len` bytes at `offset` into a new shared buffer, reading again after a short read until it has `len` bytes
     /// or reaches end of file. Fewer than `len` means end of file; none means `offset` is at or past it. `InvalidInput` if
     /// `offset + len` overflows a `u64`. The buffer is allocated up front, so `len` should be a chunk size, not a file size.
@@ -182,7 +179,7 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
     /// cursor is neither used nor moved.
     ///
     /// The default reads with [`read_at`](Self::read_at) into a `Vec` and converts it.
-    fn read_bytes_at(&self, len: usize, offset: u64) -> impl Future<Output = io::Result<Self::Bytes>> + Send {
+    fn read_bytes_at(&self, len: usize, offset: u64) -> impl Future<Output = io::Result<Bytes>> + Send {
         async move {
             if u64::try_from(len).ok().and_then(|len| offset.checked_add(len)).is_none() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "offset + len overflows"));
@@ -198,7 +195,7 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
             }
             // `with_capacity` may give more room than asked, and a read fills all of it.
             buf.truncate(len);
-            Ok(Self::Bytes::from(buf))
+            Ok(Bytes::from(buf))
         }
     }
 
@@ -206,7 +203,7 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
     /// success and on error. Positional, like [`write_all_at`](Self::write_all_at).
     ///
     /// The default copies `buf` into a `Vec` for [`write_all_at`](Self::write_all_at).
-    fn write_bytes_at(&self, buf: Self::Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, Self::Bytes)> + Send {
+    fn write_bytes_at(&self, buf: Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, Bytes)> + Send {
         async move {
             let (result, _) = self.write_all_at(buf.to_vec(), offset).await;
             (result, buf)

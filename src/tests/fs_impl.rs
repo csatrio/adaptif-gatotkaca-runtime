@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::tokio_impl::TokioHandle;
+use crate::bytes::Bytes;
 use crate::fs::{GatotkacaDirEntry, GatotkacaFile, GatotkacaFs, GatotkacaReadDir, OpenOptions};
 use crate::runtime::GatotkacaRuntimeHandle;
 
@@ -115,8 +116,8 @@ impl<X: Offload> GatotkacaFs for StdFs<X> {
         self.call(move || std::fs::read_to_string(path))
     }
 
-    fn write(&self, path: impl AsRef<Path>, contents: impl AsRef<[u8]> + Send + 'static) -> impl Future<Output = io::Result<()>> + Send {
-        let path = owned(path);
+    fn write(&self, path: impl AsRef<Path>, contents: impl Into<Bytes>) -> impl Future<Output = io::Result<()>> + Send {
+        let (path, contents) = (owned(path), contents.into());
         self.call(move || std::fs::write(path, contents))
     }
 
@@ -312,9 +313,7 @@ fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
 // Cursor calls use std's `Read`, `Write` and `Seek` for `&File`, so the OS keeps the cursor. `read_bytes_at` keeps the
 // default (read into a `Vec`, then convert): std has no registered buffers to read into.
 impl<X: Offload> GatotkacaFile for StdFile<X> {
-    type Bytes = bytes::Bytes;
-
-    fn write_bytes_at(&self, buf: bytes::Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, bytes::Bytes)> + Send {
+    fn write_bytes_at(&self, buf: Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, Bytes)> + Send {
         // Writes from the shared buffer itself, with no copy into a `Vec`: a clone goes to the call, the original comes back.
         let data = buf.clone();
         let call = self.call(move |file| pwrite_all(file, &data, offset));

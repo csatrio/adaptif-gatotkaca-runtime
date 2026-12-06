@@ -1,6 +1,5 @@
 //! Tests for every trait and the singleton macro, run against the tokio implementation in `tokio_impl`.
 
-mod bytes_impl;
 mod fs_impl;
 mod net_impl;
 mod tokio_impl;
@@ -10,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::bytes::Bytes;
 use crate::cancellation::GatotkacaCancellationToken;
 use crate::runtime::{GatotkacaJoinHandle, GatotkacaRuntime, GatotkacaRuntimeHandle, OwnedRuntime, ShutdownResult};
 #[cfg(unix)]
@@ -883,7 +883,7 @@ mod filesystem {
 
     async fn zero_copy_reads_and_writes<F: GatotkacaFs>(fs: F, dir: Scratch) {
         let path = dir.path("zc");
-        fs.write(&path, b"hello world").await.unwrap();
+        fs.write(&path, &b"hello world"[..]).await.unwrap();
         let file = fs.open_with(&path, OpenOptions::new().read(true).write(true)).await.unwrap();
 
         assert_eq!(&file.read_bytes_at(5, 6).await.unwrap()[..], b"world");
@@ -891,7 +891,7 @@ mod filesystem {
         assert!(file.read_bytes_at(4, 100).await.unwrap().is_empty(), "nothing past the end");
         assert_eq!(file.read_bytes_at(2, u64::MAX).await.unwrap_err().kind(), ErrorKind::InvalidInput);
 
-        let (written, back) = file.write_bytes_at(<F::File as GatotkacaFile>::Bytes::from(&b"HELLO"[..]), 0).await;
+        let (written, back) = file.write_bytes_at(Bytes::from_static(b"HELLO"), 0).await;
         written.unwrap();
         assert_eq!(&back[..], b"HELLO", "the buffer comes back");
         assert_eq!(fs.read(&path).await.unwrap(), b"HELLO world");
@@ -1369,6 +1369,22 @@ mod deadlines {
     }
 
     #[test]
+    fn interval_reset_restarts_the_period_from_now() {
+        let rt = runtime();
+        let mut ticks = rt.handle().timer().interval(Duration::from_millis(200));
+        rt.block_on(async {
+            let start = Instant::now();
+            GatotkacaInterval::tick(&mut ticks).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            GatotkacaInterval::reset(&mut ticks);
+            GatotkacaInterval::tick(&mut ticks).await;
+            // One full period after the reset, not the original schedule's 200 ms.
+            let elapsed = start.elapsed();
+            assert!(elapsed >= Duration::from_millis(350) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+        });
+    }
+
+    #[test]
     fn interval_reset_after_and_at_move_the_next_tick() {
         let rt = runtime();
         let mut ticks = rt.handle().timer().interval(Duration::from_secs(5));
@@ -1463,29 +1479,6 @@ mod deadlines {
             deadline.timeout(Duration::from_secs(5), async { 3 }).await
         });
         assert_eq!(rt.block_on(task).unwrap(), Ok(3));
-    }
-}
-
-// The `bytes` trait, through generic code only.
-mod shared_bytes {
-    use crate::bytes::GatotkacaBytes;
-
-    fn exercise<B: GatotkacaBytes>() {
-        assert!(B::default().is_empty());
-        let all = B::from(b"hello world".to_vec());
-        assert_eq!(&all.slice(6..)[..], b"world");
-        assert_eq!(&B::from(&b"static"[..])[..], b"static");
-        assert_eq!(B::copy_from_slice(b"copy").as_ref(), b"copy");
-        assert_eq!(&all.slice(..5)[..], b"hello");
-        // Clones and slices share memory.
-        let clone = all.clone();
-        assert_eq!(clone.as_ptr(), all.as_ptr());
-        assert_eq!(all.slice(1..).as_ptr(), all[1..].as_ptr());
-    }
-
-    #[test]
-    fn bytes_implements_the_trait() {
-        exercise::<bytes::Bytes>();
     }
 }
 
@@ -1658,12 +1651,11 @@ mod network {
     /// `write_bytes`, `write_bytes_vectored` and `send_file` from `client`, read to the end on `server`: every byte arrives, in
     /// order, on any stream family.
     async fn zero_copy_exchange<S: GatotkacaStream>(mut client: S, mut server: S, file: &S::File, contents: &[u8]) {
-        type B<S> = <S as GatotkacaStreamWrite>::Bytes;
-        let payload = B::<S>::from(pattern(1024 * 1024));
+        let payload = Bytes::from(pattern(1024 * 1024));
         // A header and a body, with empty buffers around them, and more buffers than one vectored call takes.
-        let mut parts = vec![B::<S>::default(), B::<S>::from(&b"HTTP/1.1 200 OK\r\n\r\n"[..]), B::<S>::default()];
-        parts.extend((0..40u8).map(|i| B::<S>::from(vec![i; 1000 + usize::from(i)])));
-        parts.push(B::<S>::default());
+        let mut parts = vec![Bytes::new(), Bytes::from_static(b"HTTP/1.1 200 OK\r\n\r\n"), Bytes::new()];
+        parts.extend((0..40u8).map(|i| Bytes::from(vec![i; 1000 + usize::from(i)])));
+        parts.push(Bytes::new());
         let reader = async move { read_all(&mut server).await };
         let writer = async {
             let (written, back) = client.write_bytes(payload.clone()).await;
@@ -1759,7 +1751,6 @@ mod network {
     }
 
     impl GatotkacaStreamWrite for Trickle {
-        type Bytes = bytes::Bytes;
         type File = super::fs_impl::TokioFile;
     }
 
@@ -1768,9 +1759,9 @@ mod network {
         let rt = runtime();
         let mut sink = Trickle::default();
         // Empty buffers first, between and last; more buffers than one call takes (32); lengths that are not multiples of 7.
-        let mut parts = vec![bytes::Bytes::new(), bytes::Bytes::new()];
-        parts.extend((0..50u8).map(|i| bytes::Bytes::from(vec![i; usize::from(i % 4) * 3])));
-        parts.push(bytes::Bytes::new());
+        let mut parts = vec![Bytes::new(), Bytes::new()];
+        parts.extend((0..50u8).map(|i| Bytes::from(vec![i; usize::from(i % 4) * 3])));
+        parts.push(Bytes::new());
         let (written, back) = rt.block_on(sink.write_bytes_vectored(parts.clone()));
         written.unwrap();
         assert_eq!(back, parts);
@@ -1779,6 +1770,56 @@ mod network {
         let mut expected: Vec<u8> = parts.concat();
         expected.extend_from_slice(b"tail");
         assert_eq!(sink.got, expected);
+    }
+
+    /// A datagram socket that records what it sends, implementing only the required methods.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<(Vec<u8>, Option<SocketAddr>)>>);
+
+    impl GatotkacaDatagramSocket for Recorder {
+        type Addr = SocketAddr;
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            Err(io::ErrorKind::NotConnected.into())
+        }
+
+        async fn connect<'a>(&'a self, _: &'a SocketAddr) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn send_to<'a>(&'a self, buf: Vec<u8>, addr: &'a SocketAddr) -> (io::Result<usize>, Vec<u8>) {
+            self.0.lock().unwrap().push((buf.clone(), Some(*addr)));
+            (Ok(buf.len()), buf)
+        }
+
+        async fn recv_from(&self, buf: Vec<u8>) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+            (Err(io::ErrorKind::Unsupported.into()), buf)
+        }
+
+        async fn send(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            self.0.lock().unwrap().push((buf.clone(), None));
+            (Ok(buf.len()), buf)
+        }
+
+        async fn recv(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+            (Err(io::ErrorKind::Unsupported.into()), buf)
+        }
+    }
+
+    #[test]
+    fn default_datagram_byte_sends_go_through_the_owned_sends() {
+        let rt = runtime();
+        let socket = Recorder::default();
+        let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let (sent, back) = rt.block_on(socket.send_bytes_to(Bytes::from_static(b"to"), &to));
+        assert_eq!((sent.unwrap(), &back[..]), (2, &b"to"[..]));
+        let (sent, back) = rt.block_on(socket.send_bytes(Bytes::from_static(b"peer")));
+        assert_eq!((sent.unwrap(), &back[..]), (4, &b"peer"[..]));
+        assert_eq!(*socket.0.lock().unwrap(), [(b"to".to_vec(), Some(to)), (b"peer".to_vec(), None)]);
     }
 
     #[test]
@@ -1863,7 +1904,7 @@ mod network {
             assert_eq!(received.unwrap(), (3, a_addr));
             assert_eq!(buf, b"one");
 
-            let (sent, back) = a.send_bytes_to(N::Bytes::from(&b"zero copy"[..]), &b_addr).await;
+            let (sent, back) = a.send_bytes_to(Bytes::from_static(b"zero copy"), &b_addr).await;
             assert_eq!((sent.unwrap(), &back[..]), (9, &b"zero copy"[..]));
             // A datagram longer than the spare capacity is cut short.
             let (received, buf) = b.recv_from(Vec::with_capacity(4)).await;
@@ -1889,6 +1930,10 @@ mod network {
             let (received, buf) = a.recv(Vec::with_capacity(64)).await;
             assert_eq!(received.unwrap(), 3);
             assert_eq!(buf, b"two");
+            let (sent, back) = a.send_bytes(Bytes::from_static(b"connected")).await;
+            assert_eq!((sent.unwrap(), &back[..]), (9, &b"connected"[..]));
+            let (received, buf) = b.recv(Vec::with_capacity(64)).await;
+            assert_eq!((received.unwrap(), buf.as_slice()), (9, &b"connected"[..]));
         }
     }
 
@@ -2111,7 +2156,7 @@ mod network {
             assert_eq!(from.as_pathname(), a_addr.as_pathname(), "the sender's path, so b can reply");
 
             // Reply to the address just received, borrowed.
-            let (sent, back) = b.send_bytes_to(N::Bytes::from(&b"reply"[..]), &from).await;
+            let (sent, back) = b.send_bytes_to(Bytes::from_static(b"reply"), &from).await;
             assert_eq!((sent.unwrap(), &back[..]), (5, &b"reply"[..]));
             // Truncated to the spare capacity; with none, dropped whole, and the next arrives intact.
             let (received, buf) = a.recv_from(Vec::with_capacity(2)).await;
@@ -2133,6 +2178,10 @@ mod network {
             sent.unwrap();
             let (received, _) = b.recv_from(Vec::with_capacity(64)).await;
             assert!(received.unwrap().1.is_unnamed());
+            let (sent, back) = anonymous.send_bytes(Bytes::from_static(b"anon bytes")).await;
+            assert_eq!((sent.unwrap(), &back[..]), (10, &b"anon bytes"[..]));
+            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
+            assert_eq!((received.unwrap().0, buf.as_slice()), (10, &b"anon bytes"[..]));
         }
 
         #[test]

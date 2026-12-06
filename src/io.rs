@@ -5,7 +5,7 @@
 //! for zero-copy, is on the [`net`](crate::net) stream traits, and is built on these by default.
 //!
 //! Reads fill a `&mut [u8]` instead of tokio's `ReadBuf`, as `futures-io` does: std has no stable type for a partly
-//! initialised buffer, and the crate uses std types only.
+//! initialised buffer, and a plain slice is what every executor and adapter can provide.
 
 use std::io::{self, IoSlice};
 use std::pin::Pin;

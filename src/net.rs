@@ -69,7 +69,8 @@ use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use crate::bytes::GatotkacaBytes;
+use bytes::Bytes;
+
 use crate::fs::GatotkacaFile;
 pub use crate::io::{GatotkacaAsyncRead, GatotkacaAsyncWrite};
 
@@ -84,24 +85,19 @@ pub use std::os::unix::net::SocketAddr as UnixSocketAddr;
 /// Cheap to clone; clones share whatever state the implementation keeps. Every method works from any thread. Sockets it hands
 /// out stay usable after the value that made them is dropped.
 pub trait GatotkacaNet: Clone + Send + Sync + 'static {
-    /// The shared byte buffer of the zero-copy methods. See [`bytes`](crate::bytes).
-    type Bytes: GatotkacaBytes;
-
     /// The file type [`send_file`](GatotkacaStreamWrite::send_file) sends from: the [`fs`](crate::fs) implementation this
     /// one is paired with. Naming it lets an implementation reach its own file's descriptor directly (splice holds the
-    /// engine's own handle), instead of duplicating a foreign one on every transfer. It shares [`Bytes`](Self::Bytes), so a
-    /// file's [`read_bytes_at`](GatotkacaFile::read_bytes_at) goes straight to a socket's
-    /// [`write_bytes`](GatotkacaStreamWrite::write_bytes) with no bound to spell out.
-    type File: GatotkacaFile<Bytes = Self::Bytes>;
+    /// engine's own handle), instead of duplicating a foreign one on every transfer.
+    type File: GatotkacaFile;
 
     /// A listening TCP socket.
     type TcpListener: GatotkacaListener<Stream = Self::TcpStream, Addr = SocketAddr>;
 
     /// A connected TCP socket.
-    type TcpStream: GatotkacaTcpStream<Bytes = Self::Bytes, File = Self::File>;
+    type TcpStream: GatotkacaTcpStream<File = Self::File>;
 
     /// A UDP socket.
-    type UdpSocket: GatotkacaDatagramSocket<Bytes = Self::Bytes, Addr = SocketAddr>;
+    type UdpSocket: GatotkacaDatagramSocket<Addr = SocketAddr>;
 
     /// A listening Unix-domain stream socket.
     #[cfg(unix)]
@@ -109,18 +105,18 @@ pub trait GatotkacaNet: Clone + Send + Sync + 'static {
 
     /// A connected Unix-domain stream socket.
     #[cfg(unix)]
-    type UnixStream: GatotkacaUnixStream<Bytes = Self::Bytes, File = Self::File>;
+    type UnixStream: GatotkacaUnixStream<File = Self::File>;
 
     /// A Unix-domain datagram socket.
     #[cfg(unix)]
-    type UnixDatagram: GatotkacaDatagramSocket<Bytes = Self::Bytes, Addr = UnixSocketAddr>;
+    type UnixDatagram: GatotkacaDatagramSocket<Addr = UnixSocketAddr>;
 
     /// The server TLS configuration [`accept_tls`](Self::accept_tls) runs. Built by the implementation's own constructors
     /// (for example from a rustls `ServerConfig`); this crate never looks inside it.
     type TlsAcceptor: Clone + Send + Sync + 'static;
 
     /// A server TLS stream, from [`accept_tls`](Self::accept_tls).
-    type TlsStream: GatotkacaStream<Bytes = Self::Bytes, File = Self::File>;
+    type TlsStream: GatotkacaStream<File = Self::File>;
 
     /// Binds a TCP listener to `addr`. Port `0` picks a free port; [`local_addr`](GatotkacaListener::local_addr) tells
     /// which.
@@ -297,11 +293,8 @@ pub trait GatotkacaStreamRead: GatotkacaAsyncRead + Send + Sync + Unpin + 'stati
 
 /// The write direction of a stream: poll-based writes plus owned-buffer and zero-copy writes.
 pub trait GatotkacaStreamWrite: GatotkacaAsyncWrite + Send + Sync + Unpin + 'static {
-    /// The shared byte buffer [`write_bytes`](Self::write_bytes) takes.
-    type Bytes: GatotkacaBytes;
-
     /// The file type [`send_file`](Self::send_file) sends from. See [`GatotkacaNet::File`].
-    type File: GatotkacaFile<Bytes = Self::Bytes>;
+    type File: GatotkacaFile;
 
     /// Writes from `buf[..]`, returning the count written. The buffer comes back on success and on error.
     ///
@@ -327,7 +320,7 @@ pub trait GatotkacaStreamWrite: GatotkacaAsyncWrite + Send + Sync + Unpin + 'sta
     /// once. Small writes may be copied even where zero copy is available.
     ///
     /// The default copies, through [`poll_write`](GatotkacaAsyncWrite::poll_write).
-    fn write_bytes(&mut self, buf: Self::Bytes) -> impl Future<Output = (io::Result<()>, Self::Bytes)> + Send {
+    fn write_bytes(&mut self, buf: Bytes) -> impl Future<Output = (io::Result<()>, Bytes)> + Send {
         async move {
             let result = poll_write_all(self, &buf).await;
             (result, buf)
@@ -340,7 +333,7 @@ pub trait GatotkacaStreamWrite: GatotkacaAsyncWrite + Send + Sync + Unpin + 'sta
     ///
     /// The default writes up to 32 buffers per [`poll_write_vectored`](GatotkacaAsyncWrite::poll_write_vectored), which
     /// copies on executors without zero copy and writes one buffer at a time on a sink that is not vectored.
-    fn write_bytes_vectored(&mut self, bufs: Vec<Self::Bytes>) -> impl Future<Output = (io::Result<()>, Vec<Self::Bytes>)> + Send {
+    fn write_bytes_vectored(&mut self, bufs: Vec<Bytes>) -> impl Future<Output = (io::Result<()>, Vec<Bytes>)> + Send {
         async move {
             let result = poll_write_all_vectored(self, &bufs).await;
             (result, bufs)
@@ -418,11 +411,7 @@ async fn poll_write_all<W: GatotkacaAsyncWrite + Unpin + ?Sized>(writer: &mut W,
 }
 
 /// Writes all of `bufs` through `poll_write_vectored`, up to 32 slices per call, from a stack array.
-async fn poll_write_all_vectored<W, B>(writer: &mut W, bufs: &[B]) -> io::Result<()>
-where
-    W: GatotkacaAsyncWrite + Unpin + ?Sized,
-    B: AsRef<[u8]>,
-{
+async fn poll_write_all_vectored<W: GatotkacaAsyncWrite + Unpin + ?Sized>(writer: &mut W, bufs: &[Bytes]) -> io::Result<()> {
     const MAX_SLICES: usize = 32;
     // The first buffer not yet fully written, and how much of it is.
     let (mut first, mut skip) = (0, 0);
@@ -430,7 +419,7 @@ where
         let mut slices = [IoSlice::new(&[]); MAX_SLICES];
         let mut count = 0;
         for (i, buf) in bufs[first..].iter().take(MAX_SLICES).enumerate() {
-            slices[i] = IoSlice::new(if i == 0 { &buf.as_ref()[skip..] } else { buf.as_ref() });
+            slices[i] = IoSlice::new(if i == 0 { &buf[skip..] } else { buf });
             count = i + 1;
         }
         if slices[..count].iter().all(|slice| slice.is_empty()) {
@@ -447,7 +436,7 @@ where
         };
         // Advance past what was written. Bounded by `bufs`, so a sink that reports more than it was given cannot panic here.
         while written > 0 && first < bufs.len() {
-            let left = bufs[first].as_ref().len() - skip;
+            let left = bufs[first].len() - skip;
             if written < left {
                 skip += written;
                 written = 0;
@@ -457,7 +446,7 @@ where
                 skip = 0;
             }
         }
-        while first < bufs.len() && bufs[first].as_ref().len() == skip {
+        while first < bufs.len() && bufs[first].len() == skip {
             first += 1;
             skip = 0;
         }
@@ -471,7 +460,7 @@ pub trait GatotkacaStream: GatotkacaStreamRead + GatotkacaStreamWrite {
     type ReadHalf: GatotkacaStreamRead;
 
     /// The write half from [`into_split`](Self::into_split).
-    type WriteHalf: GatotkacaStreamWrite<Bytes = Self::Bytes, File = Self::File>;
+    type WriteHalf: GatotkacaStreamWrite<File = Self::File>;
 
     /// Splits the stream so one task can read while another writes. The connection closes once both halves are dropped.
     fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf);
@@ -581,9 +570,6 @@ impl<S> From<TlsAcceptError<S>> for io::Error {
 /// buffer comes back on success and on error. Implementations receive into the uninitialised spare capacity; nothing is
 /// zeroed first. Addresses are borrowed, so replying to one peer many times copies nothing.
 pub trait GatotkacaDatagramSocket: Send + Sync + 'static {
-    /// The shared byte buffer the zero-copy sends take.
-    type Bytes: GatotkacaBytes;
-
     /// The address type of the family: [`SocketAddr`] or [`UnixSocketAddr`].
     type Addr: Clone + fmt::Debug + Send + Sync + 'static;
 
@@ -616,9 +602,17 @@ pub trait GatotkacaDatagramSocket: Send + Sync + 'static {
     /// Sends `buf` to `addr` as one datagram, letting the kernel read its pages directly where it can (`SENDMSG_ZC` on UDP;
     /// Unix sockets have no zero copy, and send from the shared buffer with one kernel copy). Behaves as
     /// [`send_to`](Self::send_to) otherwise; the implementation keeps its own clone while the kernel needs the pages.
-    fn send_bytes_to<'a>(
-        &'a self,
-        buf: Self::Bytes,
-        addr: &'a Self::Addr,
-    ) -> impl Future<Output = (io::Result<usize>, Self::Bytes)> + Send + 'a;
+    ///
+    /// The default copies `buf` into a `Vec` for [`send_to`](Self::send_to). Override it to send from `buf` itself.
+    fn send_bytes_to<'a>(&'a self, buf: Bytes, addr: &'a Self::Addr) -> impl Future<Output = (io::Result<usize>, Bytes)> + Send + 'a {
+        async move { (self.send_to(buf.to_vec(), addr).await.0, buf) }
+    }
+
+    /// Sends `buf` to the connected peer as one datagram, with zero copy where it can, as
+    /// [`send_bytes_to`](Self::send_bytes_to) does. Behaves as [`send`](Self::send) otherwise.
+    ///
+    /// The default copies `buf` into a `Vec` for [`send`](Self::send). Override it to send from `buf` itself.
+    fn send_bytes(&self, buf: Bytes) -> impl Future<Output = (io::Result<usize>, Bytes)> + Send + '_ {
+        async move { (self.send(buf.to_vec()).await.0, buf) }
+    }
 }

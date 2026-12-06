@@ -10,11 +10,12 @@ source of truth; this file is the map.
 ## Ground rules
 
 - **Interface only.** No executor in `[dependencies]`, and no implementation ships in this crate, not even behind a feature.
+  The one dependency is `bytes`, whose `Bytes` is the shared buffer of the zero-copy calls (re-exported as `crate::bytes`).
   tokio and tokio-util are dev-dependencies, used to prove the traits fit a real executor.
 - **No `dyn`.** Every trait is generic, with associated types and `impl Future` returns. Calls go straight to the executor. Do
   not add object-safe variants, boxing, or `Box<dyn Future>`.
-- **`std` types only** in public signatures (`Future`, `Duration`, `Instant`, `io::Result`, `RawFd` / `RawSocket`). No
-  executor types.
+- **`std` types and `bytes::Bytes` only** in public signatures (`Future`, `Duration`, `Instant`, `io::Result`, `RawFd` /
+  `RawSocket`, `Bytes`). No executor types.
 - **`unsafe` is documented.** Lints deny `unsafe_op_in_unsafe_fn`, undocumented `unsafe` blocks and `unsafe fn` without a
   `# Safety` section. Every `unsafe` block carries a `// SAFETY:` comment.
 - **Every public item has a doc comment** (`missing_docs` warns). Docs say what an implementation must guarantee.
@@ -24,7 +25,7 @@ source of truth; this file is the map.
 
 | Path | Contents |
 |---|---|
-| `src/lib.rs` | Crate docs and module list. Keep it thin. |
+| `src/lib.rs` | Crate docs, module list and the `bytes` re-export. Keep it thin. |
 | `src/runtime.rs` | `OwnedRuntime`, `GatotkacaRuntime<R>`, `ShutdownResult`, `GatotkacaRuntimeHandle`, `GatotkacaJoinHandle` |
 | `src/timers.rs` | `GatotkacaTimer`, `GatotkacaInterval`, `GatotkacaTimerTask`, `GatotkacaDeadline`, `DeadlineTimeout`, `DeadlineElapsed` |
 | `src/cancellation.rs` | `GatotkacaCancellationToken` |
@@ -34,12 +35,10 @@ source of truth; this file is the map.
 | `src/fs.rs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions` (buffer and cancellation contract in its module docs) |
 | `src/net.rs` | `GatotkacaNet`, `GatotkacaListener`, `GatotkacaStreamRead`, `GatotkacaStreamWrite`, `GatotkacaStream`, `GatotkacaTcpStream`, `GatotkacaUnixStream`, `GatotkacaDatagramSocket`, `ListenOptions`, `TlsAcceptError`, `UnixSocketAddr`, `UnixCredentials` (two I/O styles and the zero-copy rule in its module docs) |
 | `src/io.rs` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits over `&mut [u8]` |
-| `src/bytes.rs` | `GatotkacaBytes`: the interface of `bytes::Bytes`, as a trait |
 | `src/macros.rs` | `declare_runtime!`, the typed process-wide singleton |
 | `src/tests/tokio_impl.rs` | **Reference implementation** of every trait on tokio. Read it first when implementing. |
 | `src/tests/fs_impl.rs` | **Reference `fs` implementation**: `std::fs` through an `Offload` strategy, on tokio's blocking pool (`TokioFs`) or inline (`InlineFs`) |
 | `src/tests/net_impl.rs` | **Reference `net` implementation**: `TokioNet` over tokio sockets; TLS through tokio-rustls (unix) |
-| `src/tests/bytes_impl.rs` | `GatotkacaBytes` for `bytes::Bytes` |
 | `src/tests.rs` | Behaviour tests against the reference implementation |
 
 ## How the pieces connect
@@ -62,16 +61,16 @@ GatotkacaFs stands alone too: chosen separately from the handle, so any runtime 
    GatotkacaFs ──open / create / open_with──▶ File: positional (&self) + cursor (&mut self) + read_bytes_at / write_bytes_at
                ├─read_dir──▶ ReadDir ──next_entry──▶ DirEntry
                └─read / write / copy / rename / remove_* / create_dir* / metadata / … (all of std::fs)
-GatotkacaNet stands alone the same way, paired with one fs through its `File` type (as with `Bytes`).
+GatotkacaNet stands alone the same way, paired with one fs through its `File` type.
    GatotkacaNet ──bind_tcp──▶ TcpListener ──accept──▶ TcpStream: poll + owned I/O, write_bytes(_vectored), send_file, into_split
                 ├─connect_tcp──▶ TcpStream ──accept_tls(acceptor)──▶ TlsStream (kernel TLS where possible)
-                ├─bind_udp──▶ UdpSocket: send_to / recv_from / send / recv / send_bytes_to
+                ├─bind_udp──▶ UdpSocket: send_to / recv_from / send / recv / send_bytes_to / send_bytes
                 ├─bind_unix──▶ UnixListener ──accept──▶ UnixStream: as TcpStream, plus peer_cred   (unix only)
                 ├─connect_unix / unix_stream_pair──▶ UnixStream
                 ├─bind_unix_datagram / unbound_unix_datagram / unix_datagram_pair──▶ UnixDatagram
 Listeners of every family are GatotkacaListener and datagram sockets GatotkacaDatagramSocket; only `Addr` differs.
                 └─resolve
-Zero-copy buffers are GatotkacaBytes; a file and a socket that exchange them share one Bytes type.
+Zero-copy buffers are bytes::Bytes everywhere, so a file read goes to a socket send as is.
 ```
 
 Execution flow, the same on every executor:
@@ -103,7 +102,6 @@ Define these types, usually in your own crate:
 | deadline | `GatotkacaDeadline` (pinned) | `TokioDeadline` (a `Sleep` held inline and pin-projected, reset on arm) |
 | unconstrained future | `Future` (`GatotkacaRuntimeHandle::Unconstrained<F>`) | `tokio::task::coop::Unconstrained<F>` |
 | filesystem (optional, standalone) | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry` | `StdFs<X>`, `StdFile<X>`, … in `fs_impl.rs` |
-| shared bytes | `GatotkacaBytes` | `bytes::Bytes` (`bytes_impl.rs`) |
 | networking (optional, standalone) | `GatotkacaNet`, `GatotkacaListener`, `GatotkacaStream*`, `GatotkacaTcpStream`, `GatotkacaUnixStream`, `GatotkacaDatagramSocket` | `TokioNet` in `net_impl.rs`; tokio's own socket types (TCP, UDP, Unix) implement the traits |
 
 ### Behaviour every implementation must provide
@@ -190,24 +188,29 @@ Consumers rely on these, so every executor has to behave the same way. The tests
   (io_uring) keeps its own. `try_clone` shares cursor and lock.
 - Blocking calls (`lock`, large reads) must not stall other tasks unless the implementation is explicitly inline.
 
+**Shared bytes**
+- The zero-copy calls take and return `bytes::Bytes`. Memory of the implementation's own (a registered buffer that returns
+  to its pool on drop) becomes a `Bytes` through `Bytes::from_owner`; the owner must be `Send`. Code in this crate names it
+  `crate::bytes::Bytes`, the re-export.
+
 **Networking** (full contract: `src/net.rs` module docs)
 - Standalone like `fs`; built by the implementation's constructor (the reference takes the runtime handle). Every method
   works from any thread: the reference runs connect and resolve as runtime tasks and enters the handle for bind.
-- Streams implement the poll traits; owned-buffer and zero-copy methods have defaults over them. Owned reads fill spare
+- Streams implement the poll traits; owned-buffer and zero-copy methods have defaults over them. Datagram sockets'
+  `send_bytes_to` / `send_bytes` default to copying into the owned sends. Owned reads fill spare
   capacity, and no spare capacity returns `Ok(0)` at once. Writes write `buf[..]`. The buffer comes back on success and on error.
 - **Override the owned `read`.** The default zeroes the spare capacity per call (`poll_read` takes `&mut [u8]`). The
   reference reads into uninitialised memory with tokio's `read_buf`; a completion-based implementation submits the buffer
   (monoio: `buf.slice_mut(len..)`, since its `Vec` reads start at index 0).
 - `write_bytes_vectored` writes all buffers in order; the default needs no allocation per call. The trickle-sink test drives
   its partial and `Interrupted` paths.
-- **Zero copy is an optimisation.** `write_bytes`, `send_file`, `send_bytes_to`, `read_bytes_at` / `write_bytes_at` give the
+- **Zero copy is an optimisation.** `write_bytes`, `send_file`, `send_bytes_to` / `send_bytes`, `read_bytes_at` / `write_bytes_at` give the
   same results everywhere; tokio copies. An implementation that hands pages to the kernel keeps its own clone until the
   zero-copy notification. `send_file` takes the paired `File` type (`GatotkacaNet::File`), so an implementation uses its own
   file handle with no `dup`; a file shorter than the range is `UnexpectedEof`, an overflowing range `InvalidInput`.
 - `accept_tls` runs the handshake; kernel TLS where possible, user-space TLS otherwise, the same stream type either way
   (`GatotkacaStream::is_kernel_tls` tells; it defaults to `false`). `TlsAcceptError::stream` is the untouched socket only if
   nothing was read or written.
-- `GatotkacaNet::File` shares the net's `Bytes`, so a file's `read_bytes_at` feeds `write_bytes` with no extra bound.
 - `accept` is cancel-safe. `ListenOptions::reuse_port` is unix only (`Unsupported` elsewhere). `bind_tcp` sets
   `SO_REUSEADDR` on unix, as std does.
 - Datagram sockets (UDP, Unix) take `&self` and borrow addresses. A datagram longer than the spare capacity is truncated;

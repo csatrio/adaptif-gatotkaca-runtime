@@ -346,18 +346,6 @@ impl GatotkacaInterval for Interval {
         Interval::tick(self).await.into_std()
     }
 
-    fn reset(&mut self) {
-        Interval::reset(self);
-    }
-
-    fn reset_immediately(&mut self) {
-        Interval::reset_immediately(self);
-    }
-
-    fn reset_after(&mut self, after: Duration) {
-        Interval::reset_after(self, after);
-    }
-
     fn reset_at(&mut self, deadline: Instant) {
         Interval::reset_at(self, deadline.into());
     }

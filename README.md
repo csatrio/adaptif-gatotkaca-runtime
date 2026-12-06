@@ -95,7 +95,7 @@ shutdown: refuse new work ─▶ cancel shutdown token ─▶ wait up to timeout
 | `fs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions`: `std::fs`, asynchronous, with owned buffers and zero-copy positional reads; standalone from the handle |
 | `net` | `GatotkacaNet`, `GatotkacaListener`, `GatotkacaStream` (+ `Read` / `Write` halves), `GatotkacaTcpStream`, `GatotkacaUnixStream`, `GatotkacaDatagramSocket`, `ListenOptions`, `UnixSocketAddr`, `UnixCredentials`, `TlsAcceptError`: TCP, UDP and Unix-domain sockets with poll-based and owned-buffer I/O, zero-copy sends and kernel TLS; standalone from the handle |
 | `io` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits |
-| `bytes` | `GatotkacaBytes`: the interface of `bytes::Bytes`, so zero-copy buffers need no dependency |
+| `bytes` | The `bytes` crate, re-exported: `Bytes` is the shared buffer of every zero-copy call |
 | crate root | `declare_runtime!` |
 
 Guarantees every implementation provides:
@@ -117,7 +117,7 @@ Guarantees every implementation provides:
 abstract names, peer credentials, socket pairs). Listeners and datagram sockets share one trait per kind across families, so
 an accept loop written once serves TCP and Unix alike. Streams offer both styles: tokio-style `poll_read` / `poll_write` for
 protocol stacks, and owned buffers (`read(Vec)`, `write_all(Vec)`, which return the buffer) for completion-based executors.
-The zero-copy calls take shared buffers (`GatotkacaBytes`) or a file:
+The zero-copy calls take shared buffers (`bytes::Bytes`) or a file:
 
 ```rust,ignore
 use adaptif_gatotkaca_runtime::fs::GatotkacaFile;
@@ -131,9 +131,13 @@ stream.send_file(&file, 64 * 1024, rest).await?;
 
 On monoio these use io_uring's `SEND_ZC`, registered buffers and splice, and `accept_tls` hands the record layer to the
 kernel. On tokio they copy and TLS runs in user space. The code is the same. A net is paired with one filesystem: it names
-the file type `send_file` takes and the buffer type, so generic code says `F: GatotkacaFs<File = N::File>`. That pairing is
+the file type `send_file` takes, so generic code says `F: GatotkacaFs<File = N::File>`. That pairing is
 what lets monoio splice from its own file handle with no extra syscall. `write_bytes_vectored` sends a header and a body in
 one call. Deadlines are pinned, as the timers underneath them are: `let deadline = std::pin::pin!(timer.deadline());`.
+
+Shared buffers are `bytes::Bytes`, re-exported as `adaptif_gatotkaca_runtime::bytes`, so a file read, a socket write and
+the caller's own framing (`split_to`, `Buf`, `BytesMut::freeze`) use one type with nothing to convert. An implementation
+that reads into memory of its own (an io_uring registered buffer) wraps it with `Bytes::from_owner`.
 
 For one listener per worker on a thread-per-core runtime, bind with `ListenOptions::new().reuse_port(true)` from
 `spawn_on(i, ..)` for every `i` in `0..worker_count()`.
@@ -204,7 +208,7 @@ cargo test
 cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
-tokio, tokio-util, bytes and (on unix) libc, tokio-rustls and rcgen are dev-dependencies only. The tests implement every trait
+The one dependency is `bytes`. tokio, tokio-util and (on unix) libc, tokio-rustls and rcgen are dev-dependencies only. The tests implement every trait
 on tokio to prove the interface fits a real executor; readiness and TLS are implemented there on unix only.
 
 ## License

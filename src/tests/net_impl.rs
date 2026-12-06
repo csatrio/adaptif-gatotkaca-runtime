@@ -15,7 +15,6 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
@@ -23,6 +22,7 @@ use tokio::runtime::Handle;
 
 use super::fs_impl::TokioFile;
 use super::tokio_impl::TokioHandle;
+use crate::bytes::Bytes;
 use crate::net::{
     GatotkacaAsyncRead, GatotkacaAsyncWrite, GatotkacaDatagramSocket, GatotkacaListener, GatotkacaNet, GatotkacaStream,
     GatotkacaStreamRead, GatotkacaStreamWrite, GatotkacaTcpStream, ListenOptions, TlsAcceptError,
@@ -62,7 +62,6 @@ type Tls = tokio_rustls::server::TlsStream<TcpStream>;
 pub enum NoTls {}
 
 impl GatotkacaNet for TokioNet {
-    type Bytes = Bytes;
     type File = TokioFile;
     type TcpListener = TcpListener;
     type TcpStream = TcpStream;
@@ -261,8 +260,7 @@ macro_rules! tokio_write {
         }
 
         impl GatotkacaStreamWrite for $io {
-            type Bytes = Bytes;
-            type File = TokioFile;
+                    type File = TokioFile;
         }
     )*};
 }
@@ -316,7 +314,6 @@ impl GatotkacaStream for Tls {
 }
 
 impl GatotkacaDatagramSocket for UdpSocket {
-    type Bytes = Bytes;
     type Addr = SocketAddr;
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -359,6 +356,10 @@ impl GatotkacaDatagramSocket for UdpSocket {
     async fn send_bytes_to<'a>(&'a self, buf: Bytes, addr: &'a SocketAddr) -> (io::Result<usize>, Bytes) {
         // No `SENDMSG_ZC` in tokio: an ordinary send from the shared buffer.
         (UdpSocket::send_to(self, &buf, *addr).await, buf)
+    }
+
+    async fn send_bytes(&self, buf: Bytes) -> (io::Result<usize>, Bytes) {
+        (UdpSocket::send(self, &buf).await, buf)
     }
 }
 
@@ -423,7 +424,6 @@ fn with_std<R>(socket: &tokio::net::UnixDatagram, call: impl FnOnce(&std::os::un
 
 #[cfg(unix)]
 impl GatotkacaDatagramSocket for tokio::net::UnixDatagram {
-    type Bytes = Bytes;
     type Addr = UnixSocketAddr;
 
     fn local_addr(&self) -> io::Result<UnixSocketAddr> {
@@ -471,5 +471,9 @@ impl GatotkacaDatagramSocket for tokio::net::UnixDatagram {
         // Unix sockets have no zero copy: one kernel copy from the shared buffer.
         let result = self.async_io(tokio::io::Interest::WRITABLE, || with_std(self, |socket| socket.send_to_addr(&buf, addr))).await;
         (result, buf)
+    }
+
+    async fn send_bytes(&self, buf: Bytes) -> (io::Result<usize>, Bytes) {
+        (tokio::net::UnixDatagram::send(self, &buf).await, buf)
     }
 }

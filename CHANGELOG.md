@@ -12,6 +12,13 @@ Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed wh
 
 ### Added
 
+- `bytes` is a dependency, re-exported as `adaptif_gatotkaca_runtime::bytes`: `bytes::Bytes` is the shared buffer of every
+  zero-copy call. Callers get the whole `bytes` API (`split_to`, `Buf`, `BytesMut::freeze`) on what the facade returns,
+  and an implementation wraps memory of its own (a registered buffer) with `Bytes::from_owner`.
+- `GatotkacaDatagramSocket::send_bytes`: the connected-socket counterpart of `send_bytes_to`.
+- Defaults for `GatotkacaDatagramSocket::send_bytes_to` and `send_bytes` (copy into the owned sends), as streams have for
+  `write_bytes`; and for `GatotkacaInterval::reset`, `reset_immediately` and `reset_after`, over `reset_at`.
+
 - Unix-domain sockets in `net` (unix targets), completing TCP, UDP and Unix:
   - `GatotkacaNet::bind_unix`, `connect_unix`, `unix_stream_pair`, `bind_unix_datagram`, `unbound_unix_datagram` and
     `unix_datagram_pair`, with the associated types `UnixListener`, `UnixStream` and `UnixDatagram`.
@@ -26,9 +33,16 @@ Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed wh
 - `GatotkacaStreamWrite::write_bytes_vectored(Vec<Bytes>)`: header and body in one send (`writev`, a `SEND_ZC` chain). The
   default writes up to 32 slices per `poll_write_vectored` from a stack array, with no allocation per call.
 - `GatotkacaNet::File` and `GatotkacaStreamWrite::File`: the file type `send_file` sends from, paired with the `fs`
-  implementation like `Bytes`.
+  implementation.
 
 ### Changed
+
+- The zero-copy calls take and return `bytes::Bytes`: `read_bytes_at`, `write_bytes_at`, `write_bytes`,
+  `write_bytes_vectored`, `send_bytes_to`. The associated `Bytes` types of `GatotkacaFile`, `GatotkacaNet`,
+  `GatotkacaStreamWrite` and `GatotkacaDatagramSocket` are gone, and with them every `Bytes = Self::Bytes` bound.
+- `GatotkacaFs::write` takes `impl Into<Bytes>` instead of `impl AsRef<[u8]> + Send + 'static`: `Vec<u8>`, `String`,
+  `&'static [u8]` and `&'static str` convert with no copy, and a completion-based implementation submits the buffer as is
+  instead of copying it into one it owns. A byte-string literal is passed as a slice (`&b"..."[..]`).
 
 - `GatotkacaTcpListener` is now `GatotkacaListener`, with an associated `Addr` (`SocketAddr` for TCP, `UnixSocketAddr` for
   Unix): one accept loop serves both. Its `Stream` is any `GatotkacaStream`.
@@ -45,8 +59,6 @@ Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed wh
 - `GatotkacaNet::accept_ktls` is now `accept_tls`, and `KtlsAcceptError` is `TlsAcceptError`: the handshake gives kernel TLS
   where it can and user-space TLS otherwise (always, on tokio), so the old names promised what they did not deliver.
 - `TlsAcceptError` displays as "TLS accept failed" only; the cause stays its `source`, so an error chain prints it once.
-- `GatotkacaNet::File` and `GatotkacaStreamWrite::File` are bound to the same `Bytes` (`File: GatotkacaFile<Bytes =
-  Self::Bytes>`), so generic code no longer spells out a buffer equality bound; `F: GatotkacaFs<File = N::File>` suffices.
 - `is_kernel_tls` is a provided method of `GatotkacaStream` (default `false`); `TlsStream` is a plain `GatotkacaStream`.
 - `yield_now` moved from `GatotkacaTimer` to `GatotkacaRuntimeHandle`, next to the other scheduler calls (`consume_budget`,
   `unconstrained`).
@@ -54,15 +66,16 @@ Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed wh
   makes shutdown wait for it, and stored abort handles let shutdown abort it.
 - UDP receives with no spare capacity receive and drop the whole datagram, following the truncation rule (it was
   unspecified).
+- The tokio reference reads into the uninitialised spare capacity (`read_buf`, `recv_buf*`), with no zeroing, and holds
+  its deadline's `Sleep` inline instead of in a `Box`.
 
 ### Removed
 
 - `GatotkacaTlsStream`: folded into `GatotkacaStream::is_kernel_tls`.
 - `GatotkacaFile::as_fd`: `send_file` takes the paired file type now, and nothing else in the facade used it.
-- `GatotkacaBytes::split_to`, `split_off` and `truncate`: the facade never needed them. The trait keeps `copy_from_slice`,
-  `slice`, and its `From`, `Deref`, `Clone` and `Default` bounds.
-- The tokio reference reads into the uninitialised spare capacity (`read_buf`, `recv_buf*`), with no zeroing, and holds
-  its deadline's `Sleep` inline instead of in a `Box`.
+- `GatotkacaBytes`: the facade uses `bytes::Bytes` directly, and the `bytes` path is now the crate itself, re-exported. The trait cost every
+  implementation a newtype (the orphan rule kept it from implementing the trait for `bytes::Bytes`), and gave nothing a
+  `Bytes` cannot do: the trait required `Send`, so pooled memory had to be shareable anyway, which `Bytes::from_owner` covers.
 
 ## [0.4.0] - 2026-12-06
 
