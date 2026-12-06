@@ -1,8 +1,9 @@
 //! A tokio implementation of the `net` traits, to prove they map onto a readiness-based executor.
 //!
-//! Streams implement only the poll methods (through tokio's `AsyncRead` / `AsyncWrite`) and keep every owned-buffer and
-//! zero-copy default: tokio has neither `SEND_ZC` nor splice, so it copies, which the contract allows. TLS is tokio-rustls in
-//! user space (unix only, where the test crypto builds); elsewhere `accept_ktls` is `Unsupported` and hands the stream back.
+//! Streams implement the poll methods through tokio's `AsyncRead` / `AsyncWrite`, and override the owned `read` to read into
+//! the uninitialised spare capacity (`read_buf`), so no read pays for zeroing it. Writes keep the defaults: tokio has neither
+//! `SEND_ZC` nor splice, so `write_bytes`, `write_bytes_vectored` and `send_file` copy, which the contract allows. TLS is tokio-rustls in
+//! user space (unix only, where the test crypto builds); elsewhere `accept_tls` is `Unsupported` and hands the stream back.
 
 use std::future::Future;
 use std::io::{self, IoSlice};
@@ -16,10 +17,11 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 
+use super::fs_impl::TokioFile;
 use super::tokio_impl::TokioHandle;
 use crate::net::{
     GatotkacaAsyncRead, GatotkacaAsyncWrite, GatotkacaNet, GatotkacaStream, GatotkacaStreamRead, GatotkacaStreamWrite,
-    GatotkacaTcpListener, GatotkacaTcpStream, GatotkacaTlsStream, GatotkacaUdpSocket, KtlsAcceptError, ListenOptions,
+    GatotkacaTcpListener, GatotkacaTcpStream, GatotkacaUdpSocket, ListenOptions, TlsAcceptError,
 };
 
 /// Sockets on the tokio reference runtime's reactor.
@@ -55,6 +57,7 @@ pub enum NoTls {}
 
 impl GatotkacaNet for TokioNet {
     type Bytes = Bytes;
+    type File = TokioFile;
     type TcpListener = TcpListener;
     type TcpStream = TcpStream;
     type UdpSocket = UdpSocket;
@@ -108,22 +111,22 @@ impl GatotkacaNet for TokioNet {
     }
 
     #[cfg(unix)]
-    fn accept_ktls(
+    fn accept_tls(
         &self,
         acceptor: &tokio_rustls::TlsAcceptor,
         stream: TcpStream,
-    ) -> impl Future<Output = Result<Tls, KtlsAcceptError<TcpStream>>> + Send {
+    ) -> impl Future<Output = Result<Tls, TlsAcceptError<TcpStream>>> + Send {
         // tokio-rustls consumes the stream, so a failure never hands it back.
         let accept = acceptor.accept(stream);
-        async move { accept.await.map_err(|error| KtlsAcceptError { error, stream: None }) }
+        async move { accept.await.map_err(|error| TlsAcceptError { error, stream: None }) }
     }
 
     #[cfg(not(unix))]
-    fn accept_ktls(
+    fn accept_tls(
         &self,
         acceptor: &NoTls,
         _stream: TcpStream,
-    ) -> impl Future<Output = Result<TcpStream, KtlsAcceptError<TcpStream>>> + Send {
+    ) -> impl Future<Output = Result<TcpStream, TlsAcceptError<TcpStream>>> + Send {
         match *acceptor {}
         #[allow(unreachable_code)]
         std::future::pending()
@@ -158,7 +161,16 @@ macro_rules! tokio_read {
             }
         }
 
-        impl GatotkacaStreamRead for $io {}
+        impl GatotkacaStreamRead for $io {
+            async fn read(&mut self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+                // `read_buf` fills the uninitialised spare capacity, but would grow a full `Vec`: no spare reads nothing.
+                if buf.len() == buf.capacity() {
+                    return (Ok(0), buf);
+                }
+                let result = tokio::io::AsyncReadExt::read_buf(self, &mut buf).await;
+                (result, buf)
+            }
+        }
     )*};
 }
 
@@ -189,6 +201,7 @@ macro_rules! tokio_write {
 
         impl GatotkacaStreamWrite for $io {
             type Bytes = Bytes;
+            type File = TokioFile;
         }
     )*};
 }
@@ -237,34 +250,6 @@ impl GatotkacaStream for Tls {
     }
 }
 
-#[cfg(unix)]
-impl GatotkacaTlsStream for Tls {
-    fn is_kernel_tls(&self) -> bool {
-        false
-    }
-}
-
-// Stands in for the TLS stream type where there is no TLS; never handed out.
-#[cfg(not(unix))]
-impl GatotkacaTlsStream for TcpStream {
-    fn is_kernel_tls(&self) -> bool {
-        false
-    }
-}
-
-/// Receives into `buf`'s spare capacity with `recv`, which reports the count first. Zeroes the spare first, as the defaults do.
-async fn recv_spare<T>(
-    mut buf: Vec<u8>,
-    recv: impl AsyncFnOnce(&mut [u8]) -> io::Result<T>,
-    count: impl Fn(&T) -> usize,
-) -> (io::Result<T>, Vec<u8>) {
-    let start = buf.len();
-    buf.resize(buf.capacity(), 0);
-    let result = recv(&mut buf[start..]).await;
-    buf.truncate(start + result.as_ref().map_or(0, &count));
-    (result, buf)
-}
-
 impl GatotkacaUdpSocket for UdpSocket {
     type Bytes = Bytes;
 
@@ -284,16 +269,25 @@ impl GatotkacaUdpSocket for UdpSocket {
         (UdpSocket::send_to(self, &buf, addr).await, buf)
     }
 
-    async fn recv_from(&self, buf: Vec<u8>) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
-        recv_spare(buf, async |spare| UdpSocket::recv_from(self, spare).await, |(read, _)| *read).await
+    // The receives fill the uninitialised spare capacity through `recv_buf*`, which would grow a full `Vec` instead; with no
+    // spare capacity they receive into an empty slice, which drops the datagram whole, as the truncation rule says.
+    async fn recv_from(&self, mut buf: Vec<u8>) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+        let result = if buf.len() == buf.capacity() {
+            UdpSocket::recv_from(self, &mut []).await
+        } else {
+            UdpSocket::recv_buf_from(self, &mut buf).await
+        };
+        (result, buf)
     }
 
     async fn send(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         (UdpSocket::send(self, &buf).await, buf)
     }
 
-    async fn recv(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
-        recv_spare(buf, async |spare| UdpSocket::recv(self, spare).await, |read| *read).await
+    async fn recv(&self, mut buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
+        let result =
+            if buf.len() == buf.capacity() { UdpSocket::recv(self, &mut []).await } else { UdpSocket::recv_buf(self, &mut buf).await };
+        (result, buf)
     }
 
     async fn send_bytes_to(&self, buf: Bytes, addr: SocketAddr) -> (io::Result<usize>, Bytes) {

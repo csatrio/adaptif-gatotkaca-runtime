@@ -5,6 +5,49 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed what the facade itself cost them, and trimmed the
+0.4.0 surface. Breaking for implementors and callers: see Changed and Removed.
+
+### Added
+
+- `GatotkacaStreamWrite::write_bytes_vectored(Vec<Bytes>)`: header and body in one send (`writev`, a `SEND_ZC` chain). The
+  default writes up to 32 slices per `poll_write_vectored` from a stack array, with no allocation per call.
+- `GatotkacaNet::File` and `GatotkacaStreamWrite::File`: the file type `send_file` sends from, paired with the `fs`
+  implementation like `Bytes`.
+
+### Changed
+
+- `GatotkacaDeadline` is pinned, like tokio's `Sleep` and monoio's `Deadline` underneath it: every method takes
+  `self: Pin<&mut Self>` (`is_armed` takes `&self`), and the `Unpin` and `Sync` bounds are gone. Neither engine has to box
+  the timer any more; pin it once with `std::pin::pin!`. `DeadlineTimeout` holds a `Pin<&mut D>`.
+- `send_file` takes `&Self::File` instead of any `GatotkacaFile`. Splice needs the engine's own file handle, which outlives a
+  dropped transfer; with a foreign file type, monoio had to `dup` and close the descriptor on every transfer.
+- `send_file` returns `InvalidInput` when `offset + len` overflows (it panicked in debug builds); so does
+  `GatotkacaFile::read_bytes_at`, whose default now also never returns more than `len` bytes.
+- `GatotkacaNet::accept_ktls` is now `accept_tls`, and `KtlsAcceptError` is `TlsAcceptError`: the handshake gives kernel TLS
+  where it can and user-space TLS otherwise (always, on tokio), so the old names promised what they did not deliver.
+- `TlsAcceptError` displays as "TLS accept failed" only; the cause stays its `source`, so an error chain prints it once.
+- `GatotkacaNet::File` and `GatotkacaStreamWrite::File` are bound to the same `Bytes` (`File: GatotkacaFile<Bytes =
+  Self::Bytes>`), so generic code no longer spells out a buffer equality bound; `F: GatotkacaFs<File = N::File>` suffices.
+- `is_kernel_tls` is a provided method of `GatotkacaStream` (default `false`); `TlsStream` is a plain `GatotkacaStream`.
+- `yield_now` moved from `GatotkacaTimer` to `GatotkacaRuntimeHandle`, next to the other scheduler calls (`consume_budget`,
+  `unconstrained`).
+- The tokio reference runs each local task as one task on the pool (tokio-util's), not two: a tracker token taken at spawn
+  makes shutdown wait for it, and stored abort handles let shutdown abort it.
+- UDP receives with no spare capacity receive and drop the whole datagram, following the truncation rule (it was
+  unspecified).
+
+### Removed
+
+- `GatotkacaTlsStream`: folded into `GatotkacaStream::is_kernel_tls`.
+- `GatotkacaFile::as_fd`: `send_file` takes the paired file type now, and nothing else in the facade used it.
+- `GatotkacaBytes::split_to`, `split_off` and `truncate`: the facade never needed them. The trait keeps `copy_from_slice`,
+  `slice`, and its `From`, `Deref`, `Clone` and `Default` bounds.
+- The tokio reference reads into the uninitialised spare capacity (`read_buf`, `recv_buf*`), with no zeroing, and holds
+  its deadline's `Sleep` inline instead of in a `Box`.
+
 ## [0.4.0] - 2026-12-06
 
 Brings the facade up to what the thread-per-core monoio engine (monoio-gatotkaca-zc and its tokio shim) offers, while tokio
@@ -137,6 +180,7 @@ unaffected.
 - `task_local` module: `GatotkacaTaskLocal`, an interface only; implementations choose how keys are stored.
 - A documented safety contract for thread-per-core runtimes that meet the `Send + Sync` bounds with `unsafe impl`.
 
+[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.1.0...v0.2.0

@@ -40,9 +40,6 @@ pub trait GatotkacaTimer: Clone + Send + Sync + 'static {
     /// Completes once `deadline` is reached. Completes at once if it is already past.
     fn sleep_until(&self, deadline: Instant) -> Self::Sleep;
 
-    /// Yields once to the scheduler, letting other tasks run before this one continues.
-    fn yield_now(&self) -> impl Future<Output = ()> + Send + 'static;
-
     /// Runs `future`, giving up if it has not finished within `duration`. On timeout the future is dropped.
     fn timeout<F: Future>(&self, duration: Duration, future: F) -> Self::Timeout<F>;
 
@@ -112,45 +109,52 @@ pub trait GatotkacaTimerTask: Send + Sync + 'static {
 /// [`GatotkacaTimer::timeout`] makes a new timer each call. A deadline is one timer that stays: arming and disarming are cheap
 /// stores on executors with a timer wheel (monoio moves the entry only when it must), and a `Sleep` reset elsewhere.
 ///
-/// Arming and waiting take `&mut self`, so one task owns it. It works from any thread, like the timer that made it.
+/// **Pinned**, like the timers underneath it (tokio's `Sleep`, monoio's `Deadline`): the timer wheel points at it, so it must
+/// not move once used. Pin it once, with [`std::pin::pin!`] on the stack or `Box::pin` to keep it in a struct, and pass
+/// `Pin<&mut D>` around; that costs no allocation on the stack. One task owns it. It works from any thread, like the timer
+/// that made it.
 ///
 /// ```
+/// use std::pin::Pin;
 /// use std::time::Duration;
 ///
 /// use adaptif_gatotkaca_runtime::timers::{DeadlineElapsed, GatotkacaDeadline};
 ///
-/// async fn serve<D: GatotkacaDeadline>(deadline: &mut D) -> Result<(), DeadlineElapsed> {
+/// async fn serve<D: GatotkacaDeadline>(mut deadline: Pin<&mut D>) -> Result<(), DeadlineElapsed> {
 ///     loop {
 ///         let request = async { /* read and answer one request */ false };
 ///         // Armed for 10 s, disarmed when the request finishes or the future is dropped.
-///         if !deadline.timeout(Duration::from_secs(10), request).await? {
+///         if !deadline.as_mut().timeout(Duration::from_secs(10), request).await? {
 ///             return Ok(());
 ///         }
 ///     }
 /// }
+/// // let deadline = std::pin::pin!(timer.deadline());
+/// // serve(deadline).await?;
 /// ```
-pub trait GatotkacaDeadline: Send + Sync + Unpin + 'static {
+pub trait GatotkacaDeadline: Send + 'static {
     /// Arms the deadline to expire `after` from now, replacing any earlier expiry.
-    fn arm(&mut self, after: Duration);
+    fn arm(self: Pin<&mut Self>, after: Duration);
 
     /// Arms the deadline to expire at `deadline` (already expired if it is past), replacing any earlier expiry.
-    fn arm_at(&mut self, deadline: Instant);
+    fn arm_at(self: Pin<&mut Self>, deadline: Instant);
 
     /// Disarms the deadline. A disarmed deadline never expires.
-    fn disarm(&mut self);
+    fn disarm(self: Pin<&mut Self>);
 
     /// Whether the deadline is armed. Expiry does not disarm it.
     fn is_armed(&self) -> bool;
 
     /// `Ready` once the armed expiry has passed, and on every poll after that until it is re-armed or disarmed. `Pending`
-    /// while it is disarmed; arming takes `&mut self`, so whoever arms it polls again afterwards.
+    /// while it is disarmed; arming needs the same `Pin<&mut Self>`, so whoever arms it polls again afterwards.
     ///
     /// Like every timer, it may fire a little after the expiry, never before it by the executor's clock.
-    fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    fn poll_expired(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()>;
 
     /// Completes once the armed expiry has passed. Never completes while disarmed. See [`poll_expired`](Self::poll_expired).
-    fn expired(&mut self) -> impl Future<Output = ()> + Send + '_ {
-        std::future::poll_fn(move |cx| self.poll_expired(cx))
+    fn expired(self: Pin<&mut Self>) -> impl Future<Output = ()> + Send + '_ {
+        let mut this = self;
+        std::future::poll_fn(move |cx| this.as_mut().poll_expired(cx))
     }
 
     /// Arms the deadline for `after`, then runs `future` under it. Resolves to the output if it finishes first, or to
@@ -158,8 +162,11 @@ pub trait GatotkacaDeadline: Send + Sync + Unpin + 'static {
     /// dropped.
     ///
     /// The returned future is `Send` when `future` is.
-    fn timeout<F: Future>(&mut self, after: Duration, future: F) -> DeadlineTimeout<'_, Self, F> {
-        self.arm(after);
+    fn timeout<F: Future>(mut self: Pin<&mut Self>, after: Duration, future: F) -> DeadlineTimeout<'_, Self, F>
+    where
+        Self: Sized,
+    {
+        self.as_mut().arm(after);
         DeadlineTimeout { deadline: self, future }
     }
 }
@@ -167,29 +174,29 @@ pub trait GatotkacaDeadline: Send + Sync + Unpin + 'static {
 /// A future run under a [`GatotkacaDeadline`], from [`GatotkacaDeadline::timeout`]. Disarms the deadline when it resolves or
 /// is dropped.
 #[must_use = "futures do nothing unless polled"]
-pub struct DeadlineTimeout<'a, D: GatotkacaDeadline + ?Sized, F> {
-    deadline: &'a mut D,
+pub struct DeadlineTimeout<'a, D: GatotkacaDeadline, F> {
+    deadline: Pin<&'a mut D>,
     future: F,
 }
 
-impl<D: GatotkacaDeadline + ?Sized, F: Future> Future for DeadlineTimeout<'_, D, F> {
+impl<D: GatotkacaDeadline, F: Future> Future for DeadlineTimeout<'_, D, F> {
     type Output = Result<F::Output, DeadlineElapsed>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: `future` is structurally pinned: it is never moved out of `self`, nor moved by `Drop` (which touches only
-        // `deadline`), and `DeadlineTimeout` does not implement `Unpin` unless `F` does. `deadline` is a `&mut D` and is not
-        // pinned.
+        // `deadline`), and `DeadlineTimeout` does not implement `Unpin` unless `F` does. `deadline` is a `Pin<&mut D>`,
+        // already pinned on its own, and is only used through it.
         let this = unsafe { self.get_unchecked_mut() };
         // SAFETY: see above; `this.future` stays where it is until `this` is dropped.
         let future = unsafe { Pin::new_unchecked(&mut this.future) };
         // The future goes first, so one that is ready when the deadline passes still wins.
         if let Poll::Ready(output) = future.poll(cx) {
-            this.deadline.disarm();
+            this.deadline.as_mut().disarm();
             return Poll::Ready(Ok(output));
         }
-        match this.deadline.poll_expired(cx) {
+        match this.deadline.as_mut().poll_expired(cx) {
             Poll::Ready(()) => {
-                this.deadline.disarm();
+                this.deadline.as_mut().disarm();
                 Poll::Ready(Err(DeadlineElapsed(())))
             }
             Poll::Pending => Poll::Pending,
@@ -197,9 +204,9 @@ impl<D: GatotkacaDeadline + ?Sized, F: Future> Future for DeadlineTimeout<'_, D,
     }
 }
 
-impl<D: GatotkacaDeadline + ?Sized, F> Drop for DeadlineTimeout<'_, D, F> {
+impl<D: GatotkacaDeadline, F> Drop for DeadlineTimeout<'_, D, F> {
     fn drop(&mut self) {
-        self.deadline.disarm();
+        self.deadline.as_mut().disarm();
     }
 }
 

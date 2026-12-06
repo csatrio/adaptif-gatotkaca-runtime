@@ -173,7 +173,8 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
     type Bytes: GatotkacaBytes;
 
     /// Reads up to `len` bytes at `offset` into a new shared buffer, reading again after a short read until it has `len` bytes
-    /// or reaches end of file. Fewer than `len` means end of file; none means `offset` is at or past it.
+    /// or reaches end of file. Fewer than `len` means end of file; none means `offset` is at or past it. `InvalidInput` if
+    /// `offset + len` overflows a `u64`. The buffer is allocated up front, so `len` should be a chunk size, not a file size.
     ///
     /// The zero-copy read: an implementation may read straight into memory the kernel can send from without a copy (an
     /// io_uring registered buffer), so the result can go to a socket's
@@ -183,6 +184,9 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
     /// The default reads with [`read_at`](Self::read_at) into a `Vec` and converts it.
     fn read_bytes_at(&self, len: usize, offset: u64) -> impl Future<Output = io::Result<Self::Bytes>> + Send {
         async move {
+            if u64::try_from(len).ok().and_then(|len| offset.checked_add(len)).is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "offset + len overflows"));
+            }
             let mut buf = Vec::with_capacity(len);
             while buf.len() < len {
                 let at = offset + buf.len() as u64;
@@ -192,6 +196,8 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
                     break;
                 }
             }
+            // `with_capacity` may give more room than asked, and a read fills all of it.
+            buf.truncate(len);
             Ok(Self::Bytes::from(buf))
         }
     }
@@ -205,17 +211,6 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
             let (result, _) = self.write_all_at(buf.to_vec(), offset).await;
             (result, buf)
         }
-    }
-
-    /// The open file's descriptor, for implementations of other traits that hand it to the kernel (a socket's
-    /// [`send_file`](crate::net::GatotkacaStreamWrite::send_file) splicing from it). `None` if the file has none; callers then
-    /// fall back to reading it. The default is `None`.
-    ///
-    /// The descriptor stays open while the borrow lasts. A caller that needs it past that (an operation the kernel still runs
-    /// after its future is dropped) duplicates it.
-    #[cfg(unix)]
-    fn as_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        None
     }
 
     /// Reads into `buf`'s spare capacity at `offset`, returning the count read; `0` at end of file. See

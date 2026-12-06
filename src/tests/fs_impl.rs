@@ -71,6 +71,9 @@ pub type TokioFs = StdFs<TokioHandle>;
 /// `std::fs` on the polling thread.
 pub type InlineFs = StdFs<Inline>;
 
+/// A file of [`TokioFs`]: the file type the reference `net` sends from.
+pub type TokioFile = StdFile<TokioHandle>;
+
 impl<X: Offload> StdFs<X> {
     /// A filesystem running its calls through `offload`.
     pub fn new(offload: X) -> Self {
@@ -316,12 +319,6 @@ impl<X: Offload> GatotkacaFile for StdFile<X> {
         let data = buf.clone();
         let call = self.call(move |file| pwrite_all(file, &data, offset));
         async move { (call.await, buf) }
-    }
-
-    #[cfg(unix)]
-    fn as_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        use std::os::fd::AsFd;
-        Some(self.file.as_fd())
     }
 
     fn read_at(&self, buf: Vec<u8>, offset: u64) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send {

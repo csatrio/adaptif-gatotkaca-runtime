@@ -5,13 +5,17 @@
 //! dependencies, so it names that buffer through [`GatotkacaBytes`] instead of depending on the `bytes` crate. An
 //! implementation picks the concrete type: usually `bytes::Bytes`, or its own type over a registered buffer pool.
 //!
-//! Two implementations that should exchange buffers (a file read handed to a socket send) must use the same type. Generic code
-//! says so with an equality bound, `N: GatotkacaNet<Bytes = <F::File as GatotkacaFile>::Bytes>`.
+//! A file read handed to a socket send must use one buffer type on both sides. The traits enforce it: a
+//! [`GatotkacaNet`](crate::net::GatotkacaNet) names its paired file type, whose `Bytes` is the net's own, so generic code needs
+//! only `F: GatotkacaFs<File = N::File>`.
 
 use std::fmt::Debug;
 use std::ops::{Deref, RangeBounds};
 
-/// A cheaply cloneable, sliceable, immutable run of bytes. Mirrors the read-only part of `bytes::Bytes`.
+/// A cheaply cloneable, sliceable, immutable run of bytes. Mirrors the part of `bytes::Bytes` the facade needs: build one
+/// (`From<Vec<u8>>`, `From<&'static [u8]>`, [`copy_from_slice`](Self::copy_from_slice), `Default` for empty), read it
+/// (`Deref<Target = [u8]>`), share it (`Clone`) and take a part of it ([`slice`](Self::slice)). Code that needs more of
+/// `bytes::Bytes` names that type through the implementation.
 ///
 /// Every clone and slice views the same memory, which stays valid and unchanged while any of them lives. That is what lets an
 /// implementation hand the memory to the kernel and keep a clone until the kernel is done.
@@ -27,21 +31,4 @@ pub trait GatotkacaBytes:
     ///
     /// Panics if `range` is out of bounds or decreasing.
     fn slice(&self, range: impl RangeBounds<usize>) -> Self;
-
-    /// Splits off and returns `[0, at)`, leaving `[at, len)` in `self`. Shares memory; copies nothing.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `at > len`.
-    fn split_to(&mut self, at: usize) -> Self;
-
-    /// Splits off and returns `[at, len)`, leaving `[0, at)` in `self`. Shares memory; copies nothing.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `at > len`.
-    fn split_off(&mut self, at: usize) -> Self;
-
-    /// Shortens the view to `len` bytes. Does nothing if it is already that short.
-    fn truncate(&mut self, len: usize);
 }

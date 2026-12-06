@@ -82,7 +82,7 @@ fn sleep_until_waits_for_deadline() {
 #[test]
 fn yield_now_lets_other_task_run() {
     let rt = runtime();
-    let timer = rt.handle().timer();
+    let handle = rt.handle();
     let ran = rt.block_on(async {
         // A local set pins both tasks to this thread, so the other task can only run if we yield.
         let local = tokio::task::LocalSet::new();
@@ -91,7 +91,7 @@ fn yield_now_lets_other_task_run() {
                 let flag = Arc::new(AtomicUsize::new(0));
                 let seen = flag.clone();
                 tokio::task::spawn_local(async move { seen.store(1, Ordering::SeqCst) });
-                timer.yield_now().await;
+                handle.yield_now().await;
                 flag.load(Ordering::SeqCst)
             })
             .await
@@ -889,13 +889,12 @@ mod filesystem {
         assert_eq!(&file.read_bytes_at(5, 6).await.unwrap()[..], b"world");
         assert_eq!(&file.read_bytes_at(100, 0).await.unwrap()[..], b"hello world", "short only at end of file");
         assert!(file.read_bytes_at(4, 100).await.unwrap().is_empty(), "nothing past the end");
+        assert_eq!(file.read_bytes_at(2, u64::MAX).await.unwrap_err().kind(), ErrorKind::InvalidInput);
 
         let (written, back) = file.write_bytes_at(<F::File as GatotkacaFile>::Bytes::from(&b"HELLO"[..]), 0).await;
         written.unwrap();
         assert_eq!(&back[..], b"HELLO", "the buffer comes back");
         assert_eq!(fs.read(&path).await.unwrap(), b"HELLO world");
-        #[cfg(unix)]
-        assert!(file.as_fd().is_some());
     }
 
     async fn whole_files<F: GatotkacaFs>(fs: F, dir: Scratch) {
@@ -1351,6 +1350,8 @@ mod budget {
 
 // Interval resets and the re-armable deadline.
 mod deadlines {
+    use std::pin::pin;
+
     use super::*;
     use crate::timers::{DeadlineElapsed, GatotkacaDeadline};
 
@@ -1391,11 +1392,11 @@ mod deadlines {
     #[test]
     fn deadline_timeout_returns_output_and_disarms() {
         let rt = runtime();
-        // Made on the host thread, outside any task.
-        let mut deadline = rt.handle().timer().deadline();
+        // Made on the host thread, outside any task, and pinned on the stack: no allocation.
+        let mut deadline = pin!(rt.handle().timer().deadline());
         assert!(!deadline.is_armed());
         for round in 0..3 {
-            let output = rt.block_on(deadline.timeout(Duration::from_secs(5), async move { round }));
+            let output = rt.block_on(deadline.as_mut().timeout(Duration::from_secs(5), async move { round }));
             assert_eq!(output, Ok(round));
             assert!(!deadline.is_armed());
         }
@@ -1405,32 +1406,32 @@ mod deadlines {
     fn deadline_timeout_elapses_when_too_slow() {
         let rt = runtime();
         let timer = rt.handle().timer();
-        let mut deadline = timer.deadline();
+        let mut deadline = pin!(timer.deadline());
         let start = Instant::now();
-        let result = rt.block_on(deadline.timeout(Duration::from_millis(50), timer.sleep(Duration::from_secs(5))));
+        let result = rt.block_on(deadline.as_mut().timeout(Duration::from_millis(50), timer.sleep(Duration::from_secs(5))));
         assert!(start.elapsed() >= Duration::from_millis(50));
         let elapsed: DeadlineElapsed = result.unwrap_err();
         assert_eq!(io::Error::from(elapsed).kind(), io::ErrorKind::TimedOut);
         assert!(!deadline.is_armed());
         // Reusable after expiring.
-        assert_eq!(rt.block_on(deadline.timeout(Duration::from_secs(5), async { 1 })), Ok(1));
+        assert_eq!(rt.block_on(deadline.as_mut().timeout(Duration::from_secs(5), async { 1 })), Ok(1));
     }
 
     #[test]
     fn rearming_moves_the_expiry() {
         let rt = runtime();
-        let mut deadline = rt.handle().timer().deadline();
+        let mut deadline = pin!(rt.handle().timer().deadline());
         let start = Instant::now();
-        deadline.arm(Duration::from_millis(50));
-        deadline.arm_at(start + Duration::from_millis(250));
-        rt.block_on(deadline.expired());
+        deadline.as_mut().arm(Duration::from_millis(50));
+        deadline.as_mut().arm_at(start + Duration::from_millis(250));
+        rt.block_on(deadline.as_mut().expired());
         assert!(start.elapsed() >= Duration::from_millis(250));
         assert!(deadline.is_armed(), "expiry does not disarm");
         // Stays expired until re-armed.
-        rt.block_on(deadline.expired());
-        deadline.arm(Duration::from_millis(50));
+        rt.block_on(deadline.as_mut().expired());
+        deadline.as_mut().arm(Duration::from_millis(50));
         let again = Instant::now();
-        rt.block_on(deadline.expired());
+        rt.block_on(deadline.as_mut().expired());
         assert!(again.elapsed() >= Duration::from_millis(50));
     }
 
@@ -1438,17 +1439,17 @@ mod deadlines {
     fn a_disarmed_deadline_never_expires() {
         let rt = runtime();
         let timer = rt.handle().timer();
-        let mut deadline = timer.deadline();
-        deadline.arm(Duration::from_millis(20));
-        deadline.disarm();
-        assert!(rt.block_on(timer.timeout(Duration::from_millis(200), deadline.expired())).is_err());
+        let mut deadline = pin!(timer.deadline());
+        deadline.as_mut().arm(Duration::from_millis(20));
+        deadline.as_mut().disarm();
+        assert!(rt.block_on(timer.timeout(Duration::from_millis(200), deadline.as_mut().expired())).is_err());
     }
 
     #[test]
     fn dropping_a_timeout_disarms() {
         let rt = runtime();
-        let mut deadline = rt.handle().timer().deadline();
-        drop(deadline.timeout(Duration::from_secs(5), async {}));
+        let mut deadline = pin!(rt.handle().timer().deadline());
+        drop(deadline.as_mut().timeout(Duration::from_secs(5), async {}));
         assert!(!deadline.is_armed());
     }
 
@@ -1458,7 +1459,7 @@ mod deadlines {
         let handle = rt.handle();
         let timer = handle.timer();
         let task = handle.spawn(async move {
-            let mut deadline = timer.deadline();
+            let deadline = pin!(timer.deadline());
             deadline.timeout(Duration::from_secs(5), async { 3 }).await
         });
         assert_eq!(rt.block_on(task).unwrap(), Ok(3));
@@ -1471,20 +1472,15 @@ mod shared_bytes {
 
     fn exercise<B: GatotkacaBytes>() {
         assert!(B::default().is_empty());
-        let mut all = B::from(b"hello world".to_vec());
+        let all = B::from(b"hello world".to_vec());
         assert_eq!(&all.slice(6..)[..], b"world");
         assert_eq!(&B::from(&b"static"[..])[..], b"static");
         assert_eq!(B::copy_from_slice(b"copy").as_ref(), b"copy");
-        let head = all.split_to(6);
-        assert_eq!((&head[..], &all[..]), (&b"hello "[..], &b"world"[..]));
-        let tail = all.split_off(3);
-        assert_eq!((&all[..], &tail[..]), (&b"wor"[..], &b"ld"[..]));
-        all.truncate(1);
-        assert_eq!(&all[..], b"w");
+        assert_eq!(&all.slice(..5)[..], b"hello");
         // Clones and slices share memory.
-        let clone = head.clone();
-        assert_eq!(clone.as_ptr(), head.as_ptr());
-        assert_eq!(head.slice(1..).as_ptr(), head[1..].as_ptr());
+        let clone = all.clone();
+        assert_eq!(clone.as_ptr(), all.as_ptr());
+        assert_eq!(all.slice(1..).as_ptr(), all[1..].as_ptr());
     }
 
     #[test]
@@ -1499,7 +1495,7 @@ mod network {
     use std::path::PathBuf;
     use std::pin::Pin;
 
-    use super::fs_impl::{Inline, InlineFs};
+    use super::fs_impl::TokioFs;
     use super::net_impl::TokioNet;
     use super::*;
     use crate::fs::GatotkacaFs;
@@ -1568,6 +1564,7 @@ mod network {
     async fn owned_round_trip<N: GatotkacaNet>(net: N) {
         let (mut client, mut server) = pair(&net).await;
         assert_eq!(client.peer_addr().unwrap(), server.local_addr().unwrap());
+        assert!(!client.is_kernel_tls(), "a plain TCP stream is no TLS session");
 
         let (written, back) = client.write_all(b"ping".to_vec()).await;
         written.unwrap();
@@ -1656,38 +1653,124 @@ mod network {
         rt.block_on(split_echo(net, rt.handle()));
     }
 
-    async fn zero_copy_writes<N: GatotkacaNet>(net: N) {
+    async fn zero_copy_writes<N: GatotkacaNet, F: GatotkacaFs<File = N::File>>(net: N, fs: F) {
         let contents = pattern(200_000);
         let file_on_disk = TempFile::new("send-file", &contents);
-        let fs = InlineFs::new(Inline);
         let file = fs.open(&file_on_disk.0).await.unwrap();
 
         let (mut client, mut server) = pair(&net).await;
         let payload = N::Bytes::from(pattern(1024 * 1024));
+        // A header and a body, with empty buffers around them, and more buffers than one vectored call takes.
+        let mut parts = vec![N::Bytes::default(), N::Bytes::from(&b"HTTP/1.1 200 OK\r\n\r\n"[..]), N::Bytes::default()];
+        parts.extend((0..40u8).map(|i| N::Bytes::from(vec![i; 1000 + usize::from(i)])));
+        parts.push(N::Bytes::default());
         let reader = async move { read_all(&mut server).await };
         let writer = async {
             let (written, back) = client.write_bytes(payload.clone()).await;
             written.unwrap();
             assert_eq!(back.len(), payload.len(), "the buffer comes back whole");
+            let (written, back) = client.write_bytes_vectored(parts.clone()).await;
+            written.unwrap();
+            assert_eq!(back.len(), parts.len(), "the buffers come back");
             client.send_file(&file, 1000, 150_000).await.unwrap();
             client.send_file(&file, 0, 0).await.unwrap();
             client.shutdown().await.unwrap();
         };
         let (received, ()) = tokio::join!(reader, writer);
         let mut expected = payload.to_vec();
+        parts.iter().for_each(|part| expected.extend_from_slice(part));
         expected.extend_from_slice(&contents[1000..151_000]);
         assert!(received == expected, "zero-copy writes sent other bytes");
 
-        // A range past the end of the file fails rather than hanging.
+        // A range past the end of the file fails rather than hanging; one past `u64::MAX` is refused before any I/O.
         let (mut client, _server) = pair(&net).await;
         let error = client.send_file(&file, 150_000, 100_000).await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let error = client.send_file(&file, u64::MAX, 1).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn write_bytes_and_send_file_deliver_every_byte() {
         let (rt, net) = setup();
-        rt.block_on(zero_copy_writes(net));
+        let fs = TokioFs::new(rt.handle());
+        rt.block_on(zero_copy_writes(net, fs));
+    }
+
+    /// A sink that takes at most 7 bytes per call, across slices in order, and is interrupted every fifth call: drives every
+    /// path of the default partial-write handling.
+    #[derive(Default)]
+    struct Trickle {
+        got: Vec<u8>,
+        calls: usize,
+    }
+
+    impl Trickle {
+        fn take(&mut self, bufs: &[&[u8]]) -> std::task::Poll<io::Result<usize>> {
+            self.calls += 1;
+            // A write loop that stops making progress fails here instead of hanging the test.
+            assert!(self.calls < 10_000, "runaway write loop");
+            if self.calls.is_multiple_of(5) {
+                return std::task::Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            let mut room = 7;
+            for buf in bufs {
+                let n = buf.len().min(room);
+                self.got.extend_from_slice(&buf[..n]);
+                room -= n;
+            }
+            std::task::Poll::Ready(Ok(7 - room))
+        }
+    }
+
+    impl GatotkacaAsyncWrite for Trickle {
+        fn poll_write(self: Pin<&mut Self>, _: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<io::Result<usize>> {
+            self.get_mut().take(&[buf])
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let slices: Vec<&[u8]> = bufs.iter().map(|slice| &**slice).collect();
+            self.get_mut().take(&slices)
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl GatotkacaStreamWrite for Trickle {
+        type Bytes = bytes::Bytes;
+        type File = super::fs_impl::TokioFile;
+    }
+
+    #[test]
+    fn default_writes_survive_partial_and_interrupted_writes() {
+        let rt = runtime();
+        let mut sink = Trickle::default();
+        // Empty buffers first, between and last; more buffers than one call takes (32); lengths that are not multiples of 7.
+        let mut parts = vec![bytes::Bytes::new(), bytes::Bytes::new()];
+        parts.extend((0..50u8).map(|i| bytes::Bytes::from(vec![i; usize::from(i % 4) * 3])));
+        parts.push(bytes::Bytes::new());
+        let (written, back) = rt.block_on(sink.write_bytes_vectored(parts.clone()));
+        written.unwrap();
+        assert_eq!(back, parts);
+        let (written, _) = rt.block_on(sink.write_all(b"tail".to_vec()));
+        written.unwrap();
+        let mut expected: Vec<u8> = parts.concat();
+        expected.extend_from_slice(b"tail");
+        assert_eq!(sink.got, expected);
     }
 
     #[test]
@@ -1779,6 +1862,17 @@ mod network {
             assert_eq!(received.unwrap().0, 4);
             assert_eq!(buf, b"zero");
 
+            // With no spare capacity the datagram is received and dropped whole; the next one arrives intact.
+            for message in [&b"dropped"[..], b"kept"] {
+                let (sent, _) = a.send_to(message.to_vec(), b_addr).await;
+                sent.unwrap();
+            }
+            let (received, buf) = b.recv_from(Vec::new()).await;
+            assert_eq!((received.unwrap(), buf.len()), ((0, a_addr), 0));
+            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
+            assert_eq!(received.unwrap().0, 4);
+            assert_eq!(buf, b"kept");
+
             a.connect(b_addr).await.unwrap();
             b.connect(a_addr).await.unwrap();
             assert_eq!(a.peer_addr().unwrap(), b_addr);
@@ -1817,7 +1911,6 @@ mod network {
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
         use super::*;
-        use crate::net::GatotkacaTlsStream;
 
         /// A server acceptor and a client connector that trusts it, for `localhost`.
         fn tls_pair() -> (TlsAcceptor, TlsConnector) {
@@ -1844,7 +1937,7 @@ mod network {
         }
 
         #[test]
-        fn accept_ktls_serves_owned_io_split_and_send_file() {
+        fn accept_tls_serves_owned_io_split_and_send_file() {
             let (rt, net) = setup();
             let handle = rt.handle();
             let (acceptor, connector) = tls_pair();
@@ -1855,16 +1948,17 @@ mod network {
                 let addr = listener.local_addr().unwrap();
                 let server_net = net.clone();
                 let path = file_on_disk.0.clone();
+                let server_handle = handle.clone();
                 let server = handle.spawn(async move {
                     let (stream, _) = listener.accept().await.unwrap();
-                    let tls = server_net.accept_ktls(&acceptor, stream).await.unwrap();
+                    let tls = server_net.accept_tls(&acceptor, stream).await.unwrap();
                     assert!(!tls.is_kernel_tls(), "the tokio reference runs TLS in user space");
                     let (mut read, mut write) = tls.into_split();
                     let (received, buf) = read.read(Vec::with_capacity(64)).await;
                     assert_eq!(received.unwrap(), 4);
                     let (written, _) = write.write_all(buf).await;
                     written.unwrap();
-                    let file = InlineFs::new(Inline).open(&path).await.unwrap();
+                    let file = TokioFs::new(server_handle).open(&path).await.unwrap();
                     write.send_file(&file, 10, 50_000).await.unwrap();
                     write.shutdown().await.unwrap();
                 });
@@ -1894,10 +1988,12 @@ mod network {
                 let (mut client, server) = pair(&net).await;
                 let (written, _) = client.write_all(b"GET / HTTP/1.1\r\n\r\n".to_vec()).await;
                 written.unwrap();
-                let error = net.accept_ktls(&acceptor, server).await.unwrap_err();
+                let error = net.accept_tls(&acceptor, server).await.unwrap_err();
                 assert!(error.stream.is_none(), "the handshake began, so the socket is gone");
-                assert!(error.to_string().starts_with("TLS accept failed"));
-                let _: io::Error = error.into();
+                // The cause is the source, not repeated in the message, so an error chain prints it once.
+                assert_eq!(error.to_string(), "TLS accept failed");
+                let cause = std::error::Error::source(&error).unwrap().to_string();
+                assert_eq!(io::Error::from(error).to_string(), cause, "the conversion keeps the cause");
             });
         }
     }

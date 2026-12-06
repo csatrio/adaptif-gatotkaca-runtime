@@ -177,6 +177,9 @@ pub trait GatotkacaRuntimeHandle: Clone + Send + Sync + 'static {
         Fut: Future + 'static,
         Fut::Output: Send + 'static;
 
+    /// Yields once to the scheduler, letting other tasks run before this one continues.
+    fn yield_now(&self) -> impl Future<Output = ()> + Send + 'static;
+
     /// Takes one unit of the current task's cooperative budget, yielding to the scheduler first if it is used up.
     ///
     /// Executors give each task poll a budget of operations so one busy task cannot starve the others on its worker; their

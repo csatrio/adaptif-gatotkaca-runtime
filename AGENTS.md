@@ -32,7 +32,7 @@ source of truth; this file is the map.
 | `src/readiness.rs` | `RawSource`, `GatotkacaReadiness`, `GatotkacaRegistration` (the level contract is in its module docs) |
 | `src/task_local.rs` | `GatotkacaTaskLocal` |
 | `src/fs.rs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions` (buffer and cancellation contract in its module docs) |
-| `src/net.rs` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStreamRead`, `GatotkacaStreamWrite`, `GatotkacaStream`, `GatotkacaTcpStream`, `GatotkacaTlsStream`, `GatotkacaUdpSocket`, `ListenOptions`, `KtlsAcceptError` (two I/O styles and the zero-copy rule in its module docs) |
+| `src/net.rs` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStreamRead`, `GatotkacaStreamWrite`, `GatotkacaStream`, `GatotkacaTcpStream`, `GatotkacaUdpSocket`, `ListenOptions`, `TlsAcceptError` (two I/O styles and the zero-copy rule in its module docs) |
 | `src/io.rs` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits over `&mut [u8]` |
 | `src/bytes.rs` | `GatotkacaBytes`: the interface of `bytes::Bytes`, as a trait |
 | `src/macros.rs` | `declare_runtime!`, the typed process-wide singleton |
@@ -48,7 +48,7 @@ source of truth; this file is the map.
 OwnedRuntime ──handle()──▶ GatotkacaRuntimeHandle ──spawn()──────────▶ JoinHandle<T>: GatotkacaJoinHandle
    │                          ├─spawn_local(make)──▶ JoinHandle<T> (future built and polled on one pinned thread)
    │                          ├─spawn_on(i) / spawn_local_on(i)──▶ JoinHandle<T> (placement: hint / exact)
-   │                          ├─worker_count / current_worker / consume_budget / unconstrained
+   │                          ├─worker_count / current_worker / yield_now / consume_budget / unconstrained
    │                          ├─timer()──────▶ GatotkacaTimer ──run_after / run_every──▶ TimerTask
    │                          │                                ──interval()───────────▶ Interval
    │                          │                                ──deadline()───────────▶ Deadline ──timeout()──▶ DeadlineTimeout
@@ -62,9 +62,9 @@ GatotkacaFs stands alone too: chosen separately from the handle, so any runtime 
    GatotkacaFs ──open / create / open_with──▶ File: positional (&self) + cursor (&mut self) + read_bytes_at / write_bytes_at
                ├─read_dir──▶ ReadDir ──next_entry──▶ DirEntry
                └─read / write / copy / rename / remove_* / create_dir* / metadata / … (all of std::fs)
-GatotkacaNet stands alone the same way.
-   GatotkacaNet ──bind_tcp──▶ TcpListener ──accept──▶ TcpStream: poll + owned I/O, write_bytes, send_file, into_split
-                ├─connect_tcp──▶ TcpStream ──accept_ktls(acceptor)──▶ TlsStream (kernel TLS where possible)
+GatotkacaNet stands alone the same way, paired with one fs through its `File` type (as with `Bytes`).
+   GatotkacaNet ──bind_tcp──▶ TcpListener ──accept──▶ TcpStream: poll + owned I/O, write_bytes(_vectored), send_file, into_split
+                ├─connect_tcp──▶ TcpStream ──accept_tls(acceptor)──▶ TlsStream (kernel TLS where possible)
                 ├─bind_udp──▶ UdpSocket: send_to / recv_from / send / recv / send_bytes_to
                 └─resolve
 Zero-copy buffers are GatotkacaBytes; a file and a socket that exchange them share one Bytes type.
@@ -96,11 +96,11 @@ Define these types, usually in your own crate:
 | signals, listener | `GatotkacaSignals`, `GatotkacaSignalListener` | `TokioSignals`, `TokioSignalListener` |
 | task-local key | `GatotkacaTaskLocal` | `tokio::task::LocalKey<T>` |
 | readiness, registration | `GatotkacaReadiness`, `GatotkacaRegistration` | `TokioReadiness`, `TokioRegistration` (`AsyncFd` over a borrowed fd, unix only) |
-| deadline | `GatotkacaDeadline` | `TokioDeadline` (one boxed `Sleep`, reset on arm) |
+| deadline | `GatotkacaDeadline` (pinned) | `TokioDeadline` (a `Sleep` held inline and pin-projected, reset on arm) |
 | unconstrained future | `Future` (`GatotkacaRuntimeHandle::Unconstrained<F>`) | `tokio::task::coop::Unconstrained<F>` |
 | filesystem (optional, standalone) | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry` | `StdFs<X>`, `StdFile<X>`, … in `fs_impl.rs` |
 | shared bytes | `GatotkacaBytes` | `bytes::Bytes` (`bytes_impl.rs`) |
-| networking (optional, standalone) | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream*`, `GatotkacaTcpStream`, `GatotkacaTlsStream`, `GatotkacaUdpSocket` | `TokioNet` in `net_impl.rs`; tokio's own socket types implement the traits |
+| networking (optional, standalone) | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream*`, `GatotkacaTcpStream`, `GatotkacaUdpSocket` | `TokioNet` in `net_impl.rs`; tokio's own socket types implement the traits |
 
 ### Behaviour every implementation must provide
 
@@ -121,7 +121,9 @@ Consumers rely on these, so every executor has to behave the same way. The tests
 - `spawn_local(make)` takes a `Send` factory and works from any thread. The handle forwards `make` to a thread it chooses;
   `make` builds the future there, and the future is polled and dropped only on that thread. Join handle, panic, abort and
   shutdown rules are those of `spawn`; after shutdown begins `make` never runs. The reference wraps tokio-util
-  `LocalPoolHandle::spawn_pinned` (pool started on first use) in a tracked task that aborts the pinned task when dropped.
+  `LocalPoolHandle::spawn_pinned_by_idx` (pool started on first use) and returns tokio-util's join handle: one task per local
+  spawn. A tracker token taken at spawn makes shutdown wait for it; shutdown aborts the rest through stored abort handles,
+  since `shutdown_background` does not reach the pool's runtimes.
 - `block_in_place` frees the worker if it can, or runs the work in place. It never panics, including inside a local task.
 - `shutdown_token()` returns a **child** of the root token, so cancelling it never shuts the runtime down.
 
@@ -143,7 +145,9 @@ Consumers rely on these, so every executor has to behave the same way. The tests
   panicking callback ends that timer only.
 - Dropping a timer task **cancels** it. `detach()` lets it run on.
 - `reset_immediately` / `reset_after` / `reset_at` move only the next tick; the period stays.
-- A deadline starts disarmed and is `Unpin`. `poll_expired` is `Pending` while disarmed, `Ready` once the armed expiry has
+- A deadline starts disarmed and is **pinned** (`self: Pin<&mut Self>`), like tokio's `Sleep` and monoio's `Deadline`, so
+  no implementation boxes it; callers pin it once with `std::pin::pin!`. Disarming should be a store. `poll_expired` is
+  `Pending` while disarmed, `Ready` once the armed expiry has
   passed and on every poll after until re-armed or disarmed; expiry does not disarm. `timeout(after, f)` arms, polls `f`
   first, and disarms when it resolves or is dropped. `DeadlineTimeout` lives in the facade, so it is `Send` whenever `f` is.
 
@@ -187,15 +191,23 @@ Consumers rely on these, so every executor has to behave the same way. The tests
   works from any thread: the reference runs connect and resolve as runtime tasks and enters the handle for bind.
 - Streams implement the poll traits; owned-buffer and zero-copy methods have defaults over them. Owned reads fill spare
   capacity, and no spare capacity returns `Ok(0)` at once. Writes write `buf[..]`. The buffer comes back on success and on error.
+- **Override the owned `read`.** The default zeroes the spare capacity per call (`poll_read` takes `&mut [u8]`). The
+  reference reads into uninitialised memory with tokio's `read_buf`; a completion-based implementation submits the buffer
+  (monoio: `buf.slice_mut(len..)`, since its `Vec` reads start at index 0).
+- `write_bytes_vectored` writes all buffers in order; the default needs no allocation per call. The trickle-sink test drives
+  its partial and `Interrupted` paths.
 - **Zero copy is an optimisation.** `write_bytes`, `send_file`, `send_bytes_to`, `read_bytes_at` / `write_bytes_at` give the
   same results everywhere; tokio copies. An implementation that hands pages to the kernel keeps its own clone until the
-  zero-copy notification. `send_file` finds the descriptor through `GatotkacaFile::as_fd` and falls back to reading when it
-  is `None`; a file shorter than the range is `UnexpectedEof`.
-- `accept_ktls` runs the handshake; kernel TLS where possible, user-space TLS otherwise, the same stream type either way
-  (`is_kernel_tls` tells). `KtlsAcceptError::stream` is the untouched socket only if nothing was read or written.
+  zero-copy notification. `send_file` takes the paired `File` type (`GatotkacaNet::File`), so an implementation uses its own
+  file handle with no `dup`; a file shorter than the range is `UnexpectedEof`, an overflowing range `InvalidInput`.
+- `accept_tls` runs the handshake; kernel TLS where possible, user-space TLS otherwise, the same stream type either way
+  (`GatotkacaStream::is_kernel_tls` tells; it defaults to `false`). `TlsAcceptError::stream` is the untouched socket only if
+  nothing was read or written.
+- `GatotkacaNet::File` shares the net's `Bytes`, so a file's `read_bytes_at` feeds `write_bytes` with no extra bound.
 - `accept` is cancel-safe. `ListenOptions::reuse_port` is unix only (`Unsupported` elsewhere). `bind_tcp` sets
   `SO_REUSEADDR` on unix, as std does.
-- UDP takes `&self`. A datagram longer than the spare capacity is truncated.
+- UDP takes `&self`. A datagram longer than the spare capacity is truncated; with no spare capacity it is dropped whole.
+  Receives fill uninitialised spare capacity (the reference uses `recv_buf*`).
 
 **Task-locals**
 - Interface only: the implementation chooses how keys are declared and stored. `with` panics outside a scope, and `try_with`

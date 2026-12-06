@@ -5,14 +5,14 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 use tokio::task::coop::Unconstrained;
 use tokio::task::futures::TaskLocalFuture;
-use tokio::task::{JoinError, JoinHandle, LocalKey};
+use tokio::task::{AbortHandle, JoinError, JoinHandle, LocalKey};
 use tokio::time::{Interval, MissedTickBehavior, Sleep, Timeout, error::Elapsed};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tokio_util::task::{LocalPoolHandle, TaskTracker};
@@ -33,20 +33,14 @@ struct Shared {
     local_pool: OnceLock<LocalPoolHandle>,
     /// The next pool thread `spawn_local` picks, round robin.
     next_local: AtomicUsize,
+    /// Abort handles of local tasks, for shutdown to abort the ones still running: they run on the pool's own runtimes, which
+    /// `shutdown_background` does not reach. Finished ones are pruned when the vector is full.
+    local_tasks: Mutex<Vec<AbortHandle>>,
 }
 
 thread_local! {
     /// The worker index of a local pool thread, set by the first `spawn_local_on` that runs there.
     static LOCAL_WORKER: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Aborts the pinned task when the tracked task that awaits it is aborted or dropped by shutdown.
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// tokio shuts down by consuming its runtime, so the runtime sits in a lock that `shutdown` can take it out of.
@@ -66,6 +60,7 @@ impl OwnedRuntime for TokioRuntime {
             tracker: TaskTracker::new(),
             local_pool: OnceLock::new(),
             next_local: AtomicUsize::new(0),
+            local_tasks: Mutex::new(Vec::new()),
         };
         let handle = TokioHandle { inner: runtime.handle().clone(), shared: Arc::new(shared) };
         Self { runtime: RwLock::new(Some(runtime)), handle }
@@ -100,7 +95,10 @@ impl OwnedRuntime for TokioRuntime {
                 }
             }
         });
-        // Aborts every task still running.
+        // Aborts every task still running: local tasks on the pool's runtimes first, then this runtime's.
+        for task in shared.local_tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
         runtime.shutdown_background();
         if finished { ShutdownResult::Clean } else { ShutdownResult::TimedOut }
     }
@@ -197,25 +195,29 @@ impl GatotkacaRuntimeHandle for TokioHandle {
             return cancelled_task(&self.inner);
         }
         let pool = self.shared.local_pool.get_or_init(|| LocalPoolHandle::new(self.worker_count()));
+        // One task: tokio-util's, on the pool. Its join handle forwards panics and aborts the pinned future when aborted. The
+        // tracker token, taken here before `make` can run, makes shutdown wait for the future; dropping the future (it finished
+        // or was aborted) releases it.
+        let token = self.shared.tracker.token();
         let make = move || {
             LOCAL_WORKER.set(Some(i));
-            make()
-        };
-        // The pinned task runs on the pool's own runtime. A tracked task on this runtime awaits it, so shutdown waits for it,
-        // and aborting or dropping that task aborts the pinned one.
-        let mut pinned = AbortOnDrop(pool.spawn_pinned_by_idx(make, i));
-        self.shared.tracker.spawn_on(
+            let future = make();
             async move {
-                match (&mut pinned.0).await {
-                    Ok(output) => output,
-                    // Forwards the panic so the join handle reports it.
-                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                    // Only the tracked task aborts the pinned one, and then nothing is left to see this.
-                    Err(error) => panic!("local task cancelled outside the runtime: {error}"),
-                }
-            },
-            &self.inner,
-        )
+                let _token = token;
+                future.await
+            }
+        };
+        let task = pool.spawn_pinned_by_idx(make, i);
+        let mut tasks = self.shared.local_tasks.lock().unwrap();
+        if tasks.len() == tasks.capacity() {
+            tasks.retain(|task| !task.is_finished());
+        }
+        tasks.push(task.abort_handle());
+        task
+    }
+
+    fn yield_now(&self) -> impl Future<Output = ()> + Send + 'static {
+        tokio::task::yield_now()
     }
 
     fn consume_budget(&self) -> impl Future<Output = ()> + Send + 'static {
@@ -295,10 +297,6 @@ impl GatotkacaTimer for TokioHandle {
         tokio::time::sleep_until(deadline.into())
     }
 
-    fn yield_now(&self) -> impl Future<Output = ()> + Send + 'static {
-        tokio::task::yield_now()
-    }
-
     fn timeout<F: Future>(&self, duration: Duration, future: F) -> Timeout<F> {
         let _ctx = self.inner.enter();
         tokio::time::timeout(duration, future)
@@ -313,8 +311,7 @@ impl GatotkacaTimer for TokioHandle {
 
     fn deadline(&self) -> TokioDeadline {
         // Disarmed, so the expiry is never looked at; 30 years keeps it clear of overflow, as tokio's own far future does.
-        let sleep = GatotkacaTimer::sleep(self, Duration::from_secs(86_400 * 365 * 30));
-        TokioDeadline { sleep: Box::pin(sleep), armed: false }
+        TokioDeadline { sleep: GatotkacaTimer::sleep(self, Duration::from_secs(86_400 * 365 * 30)), armed: false }
     }
 
     fn run_after<F>(&self, delay: Duration, callback: F) -> TokioTimerTask
@@ -370,36 +367,49 @@ impl GatotkacaInterval for Interval {
     }
 }
 
-/// One tokio `Sleep`, reset on each arm. Boxed once, so the deadline is `Unpin` and can live in a struct.
+/// One tokio `Sleep`, reset on each arm, held inline: pinned with the deadline, so no allocation. Disarming is a store; the
+/// sleep keeps its old expiry, and a wake-up from it while disarmed is spurious, which is allowed.
 pub struct TokioDeadline {
-    sleep: Pin<Box<Sleep>>,
+    sleep: Sleep,
     armed: bool,
 }
 
+impl TokioDeadline {
+    /// Pin projection: the sleep stays pinned, the flag does not need to be.
+    fn project(self: Pin<&mut Self>) -> (Pin<&mut Sleep>, &mut bool) {
+        // SAFETY: `sleep` is structurally pinned: `TokioDeadline` never moves it out, has no `Drop` impl, and is `!Unpin`
+        // because `Sleep` is. `armed` is never pinned: it is a plain `bool`, handed out as `&mut bool` only.
+        let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: see above; `this.sleep` stays where it is for as long as `this` is pinned.
+        (unsafe { Pin::new_unchecked(&mut this.sleep) }, &mut this.armed)
+    }
+}
+
 impl GatotkacaDeadline for TokioDeadline {
-    fn arm(&mut self, after: Duration) {
+    fn arm(self: Pin<&mut Self>, after: Duration) {
         self.arm_at(Instant::now() + after);
     }
 
-    fn arm_at(&mut self, deadline: Instant) {
-        self.sleep.as_mut().reset(deadline.into());
-        self.armed = true;
+    fn arm_at(self: Pin<&mut Self>, deadline: Instant) {
+        let (sleep, armed) = self.project();
+        sleep.reset(deadline.into());
+        *armed = true;
     }
 
-    fn disarm(&mut self) {
-        // The sleep stays registered with its old expiry; a wake-up from it while disarmed is spurious, which is allowed.
-        self.armed = false;
+    fn disarm(self: Pin<&mut Self>) {
+        *self.project().1 = false;
     }
 
     fn is_armed(&self) -> bool {
         self.armed
     }
 
-    fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if !self.armed {
+    fn poll_expired(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let (sleep, armed) = self.project();
+        if !*armed {
             return Poll::Pending;
         }
-        self.sleep.as_mut().poll(cx)
+        sleep.poll(cx)
     }
 }
 

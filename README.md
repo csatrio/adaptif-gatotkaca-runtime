@@ -75,7 +75,7 @@ rt::get().shutdown(Some(Duration::from_secs(10)));
 ```text
 install ──▶ block_on (host thread) ──▶ handle ──┬─ spawn / spawn_local / spawn_blocking / block_in_place
                                                 ├─ placement: worker_count, current_worker, spawn_on, spawn_local_on
-                                                ├─ budget: consume_budget, has_budget_remaining, unconstrained
+                                                ├─ scheduling: yield_now, consume_budget, has_budget_remaining, unconstrained
                                                 ├─ timer: sleep, timeout, interval, run_after, run_every, deadline
                                                 ├─ signals: listen, ctrl_c
                                                 ├─ readiness: register a raw fd / socket, then readable, writable, clear_*
@@ -93,7 +93,7 @@ shutdown: refuse new work ─▶ cancel shutdown token ─▶ wait up to timeout
 | `readiness` | `RawSource`, `GatotkacaReadiness`, `GatotkacaRegistration` |
 | `task_local` | `GatotkacaTaskLocal` |
 | `fs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions`: `std::fs`, asynchronous, with owned buffers and zero-copy positional reads; standalone from the handle |
-| `net` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream` (+ `Read` / `Write` halves), `GatotkacaTcpStream`, `GatotkacaTlsStream`, `GatotkacaUdpSocket`, `ListenOptions`, `KtlsAcceptError`: sockets with poll-based and owned-buffer I/O, zero-copy sends and kernel TLS; standalone from the handle |
+| `net` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream` (+ `Read` / `Write` halves), `GatotkacaTcpStream`, `GatotkacaUdpSocket`, `ListenOptions`, `TlsAcceptError`: sockets with poll-based and owned-buffer I/O, zero-copy sends and kernel TLS; standalone from the handle |
 | `io` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits |
 | `bytes` | `GatotkacaBytes`: the interface of `bytes::Bytes`, so zero-copy buffers need no dependency |
 | crate root | `declare_runtime!` |
@@ -127,9 +127,11 @@ stream.write_bytes(chunk).await.0?;
 stream.send_file(&file, 64 * 1024, rest).await?;
 ```
 
-On monoio these use io_uring's `SEND_ZC`, registered buffers and splice, and `accept_ktls` hands the record layer to the
-kernel. On tokio they copy and TLS runs in user space. The code is the same. A file and a socket that exchange buffers must
-agree on the buffer type: `N: GatotkacaNet<Bytes = <F::File as GatotkacaFile>::Bytes>`.
+On monoio these use io_uring's `SEND_ZC`, registered buffers and splice, and `accept_tls` hands the record layer to the
+kernel. On tokio they copy and TLS runs in user space. The code is the same. A net is paired with one filesystem: it names
+the file type `send_file` takes and the buffer type, so generic code says `F: GatotkacaFs<File = N::File>`. That pairing is
+what lets monoio splice from its own file handle with no extra syscall. `write_bytes_vectored` sends a header and a body in
+one call. Deadlines are pinned, as the timers underneath them are: `let deadline = std::pin::pin!(timer.deadline());`.
 
 For one listener per worker on a thread-per-core runtime, bind with `ListenOptions::new().reuse_port(true)` from
 `spawn_on(i, ..)` for every `i` in `0..worker_count()`.

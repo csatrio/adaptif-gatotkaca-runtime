@@ -51,7 +51,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 
@@ -67,21 +67,28 @@ pub trait GatotkacaNet: Clone + Send + Sync + 'static {
     /// The shared byte buffer of the zero-copy methods. See [`bytes`](crate::bytes).
     type Bytes: GatotkacaBytes;
 
+    /// The file type [`send_file`](GatotkacaStreamWrite::send_file) sends from: the [`fs`](crate::fs) implementation this
+    /// one is paired with. Naming it lets an implementation reach its own file's descriptor directly (splice holds the
+    /// engine's own handle), instead of duplicating a foreign one on every transfer. It shares [`Bytes`](Self::Bytes), so a
+    /// file's [`read_bytes_at`](GatotkacaFile::read_bytes_at) goes straight to a socket's
+    /// [`write_bytes`](GatotkacaStreamWrite::write_bytes) with no bound to spell out.
+    type File: GatotkacaFile<Bytes = Self::Bytes>;
+
     /// A listening TCP socket.
     type TcpListener: GatotkacaTcpListener<Stream = Self::TcpStream>;
 
     /// A connected TCP socket.
-    type TcpStream: GatotkacaTcpStream<Bytes = Self::Bytes>;
+    type TcpStream: GatotkacaTcpStream<Bytes = Self::Bytes, File = Self::File>;
 
     /// A UDP socket.
     type UdpSocket: GatotkacaUdpSocket<Bytes = Self::Bytes>;
 
-    /// The server TLS configuration [`accept_ktls`](Self::accept_ktls) runs. Built by the implementation's own constructors
+    /// The server TLS configuration [`accept_tls`](Self::accept_tls) runs. Built by the implementation's own constructors
     /// (for example from a rustls `ServerConfig`); this crate never looks inside it.
     type TlsAcceptor: Clone + Send + Sync + 'static;
 
-    /// A server TLS stream, from [`accept_ktls`](Self::accept_ktls).
-    type TlsStream: GatotkacaTlsStream<Bytes = Self::Bytes>;
+    /// A server TLS stream, from [`accept_tls`](Self::accept_tls).
+    type TlsStream: GatotkacaStream<Bytes = Self::Bytes, File = Self::File>;
 
     /// Binds a TCP listener to `addr`. Port `0` picks a free port; [`local_addr`](GatotkacaTcpListener::local_addr) tells
     /// which.
@@ -118,18 +125,18 @@ pub trait GatotkacaNet: Clone + Send + Sync + 'static {
     /// Where it can, the implementation then moves the record layer into the kernel (kTLS): reads and writes become plain
     /// socket calls, and [`send_file`](GatotkacaStreamWrite::send_file) lets the kernel encrypt straight from the page cache.
     /// Otherwise it runs TLS in user space. Both give the same stream type and the same behaviour;
-    /// [`is_kernel_tls`](GatotkacaTlsStream::is_kernel_tls) says which happened.
+    /// [`is_kernel_tls`](GatotkacaStream::is_kernel_tls) says which happened.
     ///
     /// # Errors
     ///
-    /// A [`KtlsAcceptError`] with the cause: the handshake failed, the peer left, or the acceptor cannot serve this stream. Its
-    /// [`stream`](KtlsAcceptError::stream) is the socket, untouched, when nothing was read from or written to it (so the
+    /// A [`TlsAcceptError`] with the cause: the handshake failed, the peer left, or the acceptor cannot serve this stream. Its
+    /// [`stream`](TlsAcceptError::stream) is the socket, untouched, when nothing was read from or written to it (so the
     /// caller can still use it otherwise), and `None` once the handshake began.
-    fn accept_ktls(
+    fn accept_tls(
         &self,
         acceptor: &Self::TlsAcceptor,
         stream: Self::TcpStream,
-    ) -> impl Future<Output = Result<Self::TlsStream, KtlsAcceptError<Self::TcpStream>>> + Send;
+    ) -> impl Future<Output = Result<Self::TlsStream, TlsAcceptError<Self::TcpStream>>> + Send;
 }
 
 /// How [`GatotkacaNet::bind_tcp`] sets up a listener. A plain value, like [`OpenOptions`](crate::fs::OpenOptions).
@@ -193,7 +200,10 @@ pub trait GatotkacaStreamRead: GatotkacaAsyncRead + Send + Sync + Unpin + 'stati
     /// capacity reads nothing and returns `Ok(0)` at once, which looks like end of stream. The buffer comes back on success and on
     /// error.
     ///
-    /// The default zeroes the spare capacity, then calls [`poll_read`](GatotkacaAsyncRead::poll_read) on it.
+    /// The default zeroes the spare capacity, then calls [`poll_read`](GatotkacaAsyncRead::poll_read) on it. That zeroing is a
+    /// `memset` of the whole spare capacity per call: implementations override this to read into the uninitialised spare
+    /// capacity directly (a completion-based one by submitting the buffer, a readiness-based one with its executor's own
+    /// uninitialised-buffer read, as the tokio reference does with `read_buf`).
     fn read(&mut self, mut buf: Vec<u8>) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send {
         async move {
             let start = buf.len();
@@ -213,6 +223,9 @@ pub trait GatotkacaStreamRead: GatotkacaAsyncRead + Send + Sync + Unpin + 'stati
 pub trait GatotkacaStreamWrite: GatotkacaAsyncWrite + Send + Sync + Unpin + 'static {
     /// The shared byte buffer [`write_bytes`](Self::write_bytes) takes.
     type Bytes: GatotkacaBytes;
+
+    /// The file type [`send_file`](Self::send_file) sends from. See [`GatotkacaNet::File`].
+    type File: GatotkacaFile<Bytes = Self::Bytes>;
 
     /// Writes from `buf[..]`, returning the count written. The buffer comes back on success and on error.
     ///
@@ -245,29 +258,40 @@ pub trait GatotkacaStreamWrite: GatotkacaAsyncWrite + Send + Sync + Unpin + 'sta
         }
     }
 
+    /// Writes all of `bufs`, in order, as few sends as the implementation can (one `writev`, a chain of `SEND_ZC`s), letting
+    /// the kernel read the pages directly where it can. For a header and a body, this saves a send and a copy. The buffers
+    /// come back on success and on error.
+    ///
+    /// The default writes up to 32 buffers per [`poll_write_vectored`](GatotkacaAsyncWrite::poll_write_vectored), which
+    /// copies on executors without zero copy and writes one buffer at a time on a sink that is not vectored.
+    fn write_bytes_vectored(&mut self, bufs: Vec<Self::Bytes>) -> impl Future<Output = (io::Result<()>, Vec<Self::Bytes>)> + Send {
+        async move {
+            let result = poll_write_all_vectored(self, &bufs).await;
+            (result, bufs)
+        }
+    }
+
     /// Sends `len` bytes of `file`, from `offset`, without the payload passing through user space where the implementation can
-    /// (splice from the page cache; with [kernel TLS](GatotkacaNet::accept_ktls) the kernel encrypts it on the way).
+    /// (splice from the page cache; with [kernel TLS](GatotkacaNet::accept_tls) the kernel encrypts it on the way).
     ///
     /// Finish earlier writes first: the file's bytes follow what the stream already sent. `len == 0` sends nothing. The file's
-    /// cursor is neither used nor moved.
+    /// cursor is neither used nor moved. The file is the paired [`File`](Self::File) type, so an implementation reaches its
+    /// descriptor with no extra syscall.
     ///
-    /// The default reads the file in chunks with [`read_at`](GatotkacaFile::read_at) and writes each with
-    /// [`write_all`](Self::write_all). An implementation that splices finds the file's descriptor through
-    /// [`GatotkacaFile::as_fd`], and falls back to the default when there is none.
+    /// The default reads the file in chunks of up to 64 KiB with [`read_at`](GatotkacaFile::read_at) and writes each with
+    /// [`write_all`](Self::write_all).
     ///
     /// # Errors
     ///
-    /// `UnexpectedEof` if the file ends before `offset + len` (it was truncated), otherwise the file's or the stream's error
-    /// (`BrokenPipe` once the peer closed). After an error, or if the future is dropped, the stream's output stops at an
-    /// unknown point: close it.
-    fn send_file<'a, F: GatotkacaFile>(
-        &'a mut self,
-        file: &'a F,
-        offset: u64,
-        len: u64,
-    ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+    /// `InvalidInput` if `offset + len` overflows a `u64`; `UnexpectedEof` if the file ends before `offset + len` (it was
+    /// truncated); otherwise the file's or the stream's error (`BrokenPipe` once the peer closed). After an error, or if the
+    /// future is dropped, the stream's output stops at an unknown point: close it.
+    fn send_file<'a>(&'a mut self, file: &'a Self::File, offset: u64, len: u64) -> impl Future<Output = io::Result<()>> + Send + 'a {
         async move {
             const CHUNK: u64 = 64 * 1024;
+            if offset.checked_add(len).is_none() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "offset + len overflows"));
+            }
             let mut buf = Vec::new();
             let mut sent = 0;
             while sent < len {
@@ -279,6 +303,7 @@ pub trait GatotkacaStreamWrite: GatotkacaAsyncWrite + Send + Sync + Unpin + 'sta
                 match read? {
                     0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "file ended before the range was sent")),
                     read => {
+                        // The buffer may hold more than asked (capacity from an earlier, larger chunk): send only the range.
                         let take = (read as u64).min(len - sent);
                         buf.truncate(take as usize);
                         let (written, back) = self.write_all(buf).await;
@@ -316,16 +341,71 @@ async fn poll_write_all<W: GatotkacaAsyncWrite + Unpin + ?Sized>(writer: &mut W,
     Ok(())
 }
 
+/// Writes all of `bufs` through `poll_write_vectored`, up to 32 slices per call, from a stack array.
+async fn poll_write_all_vectored<W, B>(writer: &mut W, bufs: &[B]) -> io::Result<()>
+where
+    W: GatotkacaAsyncWrite + Unpin + ?Sized,
+    B: AsRef<[u8]>,
+{
+    const MAX_SLICES: usize = 32;
+    // The first buffer not yet fully written, and how much of it is.
+    let (mut first, mut skip) = (0, 0);
+    while first < bufs.len() {
+        let mut slices = [IoSlice::new(&[]); MAX_SLICES];
+        let mut count = 0;
+        for (i, buf) in bufs[first..].iter().take(MAX_SLICES).enumerate() {
+            slices[i] = IoSlice::new(if i == 0 { &buf.as_ref()[skip..] } else { buf.as_ref() });
+            count = i + 1;
+        }
+        if slices[..count].iter().all(|slice| slice.is_empty()) {
+            // Only empty buffers left in this window: nothing to send for them.
+            first += count;
+            skip = 0;
+            continue;
+        }
+        let mut written = match std::future::poll_fn(|cx| Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..count])).await {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(written) => written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        // Advance past what was written. Bounded by `bufs`, so a sink that reports more than it was given cannot panic here.
+        while written > 0 && first < bufs.len() {
+            let left = bufs[first].as_ref().len() - skip;
+            if written < left {
+                skip += written;
+                written = 0;
+            } else {
+                written -= left;
+                first += 1;
+                skip = 0;
+            }
+        }
+        while first < bufs.len() && bufs[first].as_ref().len() == skip {
+            first += 1;
+            skip = 0;
+        }
+    }
+    Ok(())
+}
+
 /// A full-duplex byte stream: a TCP connection or a TLS session over one. Dropping it closes the connection.
 pub trait GatotkacaStream: GatotkacaStreamRead + GatotkacaStreamWrite {
     /// The read half from [`into_split`](Self::into_split).
     type ReadHalf: GatotkacaStreamRead;
 
     /// The write half from [`into_split`](Self::into_split).
-    type WriteHalf: GatotkacaStreamWrite<Bytes = Self::Bytes>;
+    type WriteHalf: GatotkacaStreamWrite<Bytes = Self::Bytes, File = Self::File>;
 
     /// Splits the stream so one task can read while another writes. The connection closes once both halves are dropped.
     fn into_split(self) -> (Self::ReadHalf, Self::WriteHalf);
+
+    /// Whether a TLS session's record layer runs in the kernel (kTLS) rather than in user space. Behaviour is the same either
+    /// way; kernel TLS saves the copies and lets [`send_file`](GatotkacaStreamWrite::send_file) splice. The default is
+    /// `false`, right for every stream that is not a TLS session from [`accept_tls`](GatotkacaNet::accept_tls).
+    fn is_kernel_tls(&self) -> bool {
+        false
+    }
 }
 
 /// A connected TCP socket, from [`GatotkacaNet::connect_tcp`] or [`GatotkacaTcpListener::accept`].
@@ -343,41 +423,35 @@ pub trait GatotkacaTcpStream: GatotkacaStream {
     fn nodelay(&self) -> io::Result<bool>;
 }
 
-/// A server TLS session, from [`GatotkacaNet::accept_ktls`].
-pub trait GatotkacaTlsStream: GatotkacaStream {
-    /// Whether the record layer runs in the kernel (kTLS) rather than in user space. Behaviour is the same either way; kernel
-    /// TLS saves the copies and lets [`send_file`](GatotkacaStreamWrite::send_file) splice.
-    fn is_kernel_tls(&self) -> bool;
-}
-
-/// Why [`GatotkacaNet::accept_ktls`] failed, and the socket back when it is untouched.
-pub struct KtlsAcceptError<S> {
+/// Why [`GatotkacaNet::accept_tls`] failed, and the socket back when it is untouched.
+pub struct TlsAcceptError<S> {
     /// What went wrong.
     pub error: io::Error,
     /// The socket, when nothing was read from or written to it; `None` once the handshake began (the socket is then closed).
     pub stream: Option<S>,
 }
 
-impl<S> fmt::Debug for KtlsAcceptError<S> {
+impl<S> fmt::Debug for TlsAcceptError<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KtlsAcceptError").field("error", &self.error).field("stream_returned", &self.stream.is_some()).finish()
+        f.debug_struct("TlsAcceptError").field("error", &self.error).field("stream_returned", &self.stream.is_some()).finish()
     }
 }
 
-impl<S> fmt::Display for KtlsAcceptError<S> {
+impl<S> fmt::Display for TlsAcceptError<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "TLS accept failed: {}", self.error)
+        // The cause is `source`; repeating it here would print it twice in an error chain.
+        f.write_str("TLS accept failed")
     }
 }
 
-impl<S> std::error::Error for KtlsAcceptError<S> {
+impl<S> std::error::Error for TlsAcceptError<S> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.error)
     }
 }
 
-impl<S> From<KtlsAcceptError<S>> for io::Error {
-    fn from(error: KtlsAcceptError<S>) -> Self {
+impl<S> From<TlsAcceptError<S>> for io::Error {
+    fn from(error: TlsAcceptError<S>) -> Self {
         error.error
     }
 }
@@ -386,7 +460,9 @@ impl<S> From<KtlsAcceptError<S>> for io::Error {
 /// closes the socket.
 ///
 /// Buffers are owned, as for streams: receives fill spare capacity (a datagram longer than that is truncated, its rest
-/// lost), sends send `buf[..]` as one datagram, and the buffer comes back on success and on error.
+/// lost; with no spare capacity the whole datagram is received and dropped), sends send `buf[..]` as one datagram, and the
+/// buffer comes back on success and on error. Implementations receive into the uninitialised spare capacity; nothing is
+/// zeroed first.
 pub trait GatotkacaUdpSocket: Send + Sync + 'static {
     /// The shared byte buffer the zero-copy sends take.
     type Bytes: GatotkacaBytes;

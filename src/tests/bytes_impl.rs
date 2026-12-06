@@ -15,16 +15,4 @@ impl GatotkacaBytes for Bytes {
     fn slice(&self, range: impl RangeBounds<usize>) -> Self {
         Bytes::slice(self, range)
     }
-
-    fn split_to(&mut self, at: usize) -> Self {
-        Bytes::split_to(self, at)
-    }
-
-    fn split_off(&mut self, at: usize) -> Self {
-        Bytes::split_off(self, at)
-    }
-
-    fn truncate(&mut self, len: usize) {
-        Bytes::truncate(self, len);
-    }
 }
