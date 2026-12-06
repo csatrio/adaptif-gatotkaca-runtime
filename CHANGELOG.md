@@ -7,8 +7,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed what the facade itself cost them, and trimmed the
-0.4.0 surface. Breaking for implementors and callers: see Changed and Removed.
+## [0.5.0] - 2026-12-06
+
+Unix-domain sockets complete `net` (TCP, UDP and Unix on one set of traits), the zero-copy calls use `bytes::Bytes` directly,
+and every trait was checked against the monoio-gatotkaca-zc engine and tokio to remove what the facade itself cost them.
+Breaking for implementors and callers: see Changed and Removed.
 
 ### Added
 
@@ -78,6 +81,8 @@ Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed wh
   `Bytes` cannot do: the trait required `Send`, so pooled memory had to be shareable anyway, which `Bytes::from_owner` covers.
 
 ## [0.4.0] - 2026-12-06
+
+Tagged in the repository but not published to crates.io; 0.5.0 replaces it.
 
 Brings the facade up to what the thread-per-core monoio engine (monoio-gatotkaca-zc and its tokio shim) offers, while tokio
 still implements every part. Breaking for implementors: `GatotkacaRuntimeHandle`, `GatotkacaTimer`, `GatotkacaInterval` and
@@ -209,7 +214,8 @@ unaffected.
 - `task_local` module: `GatotkacaTaskLocal`, an interface only; implementations choose how keys are stored.
 - A documented safety contract for thread-per-core runtimes that meet the `Send + Sync` bounds with `unsafe impl`.
 
-[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.1.0...v0.2.0
