@@ -32,7 +32,7 @@ source of truth; this file is the map.
 | `src/readiness.rs` | `RawSource`, `GatotkacaReadiness`, `GatotkacaRegistration` (the level contract is in its module docs) |
 | `src/task_local.rs` | `GatotkacaTaskLocal` |
 | `src/fs.rs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions` (buffer and cancellation contract in its module docs) |
-| `src/net.rs` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStreamRead`, `GatotkacaStreamWrite`, `GatotkacaStream`, `GatotkacaTcpStream`, `GatotkacaUdpSocket`, `ListenOptions`, `TlsAcceptError` (two I/O styles and the zero-copy rule in its module docs) |
+| `src/net.rs` | `GatotkacaNet`, `GatotkacaListener`, `GatotkacaStreamRead`, `GatotkacaStreamWrite`, `GatotkacaStream`, `GatotkacaTcpStream`, `GatotkacaUnixStream`, `GatotkacaDatagramSocket`, `ListenOptions`, `TlsAcceptError`, `UnixSocketAddr`, `UnixCredentials` (two I/O styles and the zero-copy rule in its module docs) |
 | `src/io.rs` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits over `&mut [u8]` |
 | `src/bytes.rs` | `GatotkacaBytes`: the interface of `bytes::Bytes`, as a trait |
 | `src/macros.rs` | `declare_runtime!`, the typed process-wide singleton |
@@ -66,6 +66,10 @@ GatotkacaNet stands alone the same way, paired with one fs through its `File` ty
    GatotkacaNet ──bind_tcp──▶ TcpListener ──accept──▶ TcpStream: poll + owned I/O, write_bytes(_vectored), send_file, into_split
                 ├─connect_tcp──▶ TcpStream ──accept_tls(acceptor)──▶ TlsStream (kernel TLS where possible)
                 ├─bind_udp──▶ UdpSocket: send_to / recv_from / send / recv / send_bytes_to
+                ├─bind_unix──▶ UnixListener ──accept──▶ UnixStream: as TcpStream, plus peer_cred   (unix only)
+                ├─connect_unix / unix_stream_pair──▶ UnixStream
+                ├─bind_unix_datagram / unbound_unix_datagram / unix_datagram_pair──▶ UnixDatagram
+Listeners of every family are GatotkacaListener and datagram sockets GatotkacaDatagramSocket; only `Addr` differs.
                 └─resolve
 Zero-copy buffers are GatotkacaBytes; a file and a socket that exchange them share one Bytes type.
 ```
@@ -100,7 +104,7 @@ Define these types, usually in your own crate:
 | unconstrained future | `Future` (`GatotkacaRuntimeHandle::Unconstrained<F>`) | `tokio::task::coop::Unconstrained<F>` |
 | filesystem (optional, standalone) | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry` | `StdFs<X>`, `StdFile<X>`, … in `fs_impl.rs` |
 | shared bytes | `GatotkacaBytes` | `bytes::Bytes` (`bytes_impl.rs`) |
-| networking (optional, standalone) | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream*`, `GatotkacaTcpStream`, `GatotkacaUdpSocket` | `TokioNet` in `net_impl.rs`; tokio's own socket types implement the traits |
+| networking (optional, standalone) | `GatotkacaNet`, `GatotkacaListener`, `GatotkacaStream*`, `GatotkacaTcpStream`, `GatotkacaUnixStream`, `GatotkacaDatagramSocket` | `TokioNet` in `net_impl.rs`; tokio's own socket types (TCP, UDP, Unix) implement the traits |
 
 ### Behaviour every implementation must provide
 
@@ -206,8 +210,26 @@ Consumers rely on these, so every executor has to behave the same way. The tests
 - `GatotkacaNet::File` shares the net's `Bytes`, so a file's `read_bytes_at` feeds `write_bytes` with no extra bound.
 - `accept` is cancel-safe. `ListenOptions::reuse_port` is unix only (`Unsupported` elsewhere). `bind_tcp` sets
   `SO_REUSEADDR` on unix, as std does.
-- UDP takes `&self`. A datagram longer than the spare capacity is truncated; with no spare capacity it is dropped whole.
+- Datagram sockets (UDP, Unix) take `&self` and borrow addresses. A datagram longer than the spare capacity is truncated;
+  with no spare capacity it is dropped whole.
   Receives fill uninitialised spare capacity (the reference uses `recv_buf*`).
+
+**Unix-domain sockets** (unix targets only; full contract: `src/net.rs`)
+- Addresses are std's `UnixSocketAddr`: a path, an abstract name (Linux) or unnamed. tokio's address wraps it, so its
+  conversion is a move; monoio's holds a `sockaddr_un` inline, so convert with `UnixSocketAddr::from_pathname` /
+  `from_abstract_name` (no allocation) and, for unnamed peers (most accepted clients), clone one cached unnamed address
+  instead of making it each time.
+- `bind_unix` and `bind_unix_datagram` reject an unnamed address with `InvalidInput` (Linux would autobind). A path that
+  exists is `AddrInUse`; dropping the socket leaves the file, as std does. Pairs and unbound sockets never wait, so those
+  constructors are not `async`.
+- Datagram `send_to` and `connect` take paths and abstract names. tokio's calls take paths only, so the reference uses std's
+  `send_to_addr` / `connect_addr` on a borrowed std view of the descriptor inside `async_io`; monoio's `send_to` also takes a
+  path only, and needs a `sockaddr_un` variant for abstract destinations.
+- `peer_cred` is the kernel's record of the peer at connect: uid, gid and, where the platform has it, pid.
+- No zero copy on Unix sockets in Linux: `write_bytes` sends from the shared buffer with one kernel copy. `send_file` splices
+  where the implementation has a splice sink for Unix streams (monoio has one for TCP only today) and copies otherwise.
+- Tests call the facade through generic functions (`N: GatotkacaNet`): tokio's inherent methods share names with the
+  traits' and would otherwise be picked silently.
 
 **Task-locals**
 - Interface only: the implementation chooses how keys are declared and stored. `with` panics outside a scope, and `try_with`

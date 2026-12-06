@@ -1,4 +1,5 @@
-//! Networking traits: TCP and UDP sockets, kernel TLS, and zero-copy sends, over whichever implementation runs underneath.
+//! Networking traits: TCP, UDP and Unix-domain sockets, kernel TLS, and zero-copy sends, over whichever implementation runs
+//! underneath.
 //!
 //! Like [`fs`](crate::fs), networking is **standalone**: a [`GatotkacaNet`] is chosen separately from the runtime handle.
 //! An implementation is built by its own constructor, typically from the runtime it registers sockets with, and every method
@@ -7,6 +8,15 @@
 //! - **Readiness-based** (tokio, mio, epoll): non-blocking syscalls into the caller's memory, waiting on the reactor after
 //!   `WouldBlock`.
 //! - **Completion-based** (monoio, io_uring): each operation is submitted to the kernel with an owned buffer.
+//!
+//! # One shape for every socket family
+//!
+//! A listener is a [`GatotkacaListener`] and a datagram socket a [`GatotkacaDatagramSocket`], whatever the family; only the
+//! address type differs ([`SocketAddr`] for TCP and UDP, [`UnixSocketAddr`] for Unix sockets). An accept loop or a datagram
+//! server written once serves both. Streams of every family are [`GatotkacaStream`]s, with [`GatotkacaTcpStream`] and
+//! [`GatotkacaUnixStream`] adding what is specific to each.
+//!
+//! Unix-domain sockets exist on unix targets only, so their items are compiled there only.
 //!
 //! # Two ways to do stream I/O
 //!
@@ -27,7 +37,7 @@
 //! # Zero copy is an optimisation, never a contract
 //!
 //! [`write_bytes`](GatotkacaStreamWrite::write_bytes), [`send_file`](GatotkacaStreamWrite::send_file),
-//! [`send_bytes_to`](GatotkacaUdpSocket::send_bytes_to) and the file side's
+//! [`send_bytes_to`](GatotkacaDatagramSocket::send_bytes_to) and the file side's
 //! [`read_bytes_at`](crate::fs::GatotkacaFile::read_bytes_at) behave the same on every implementation. Where the platform
 //! allows, the kernel reads the caller's pages directly (`SEND_ZC`, `SENDMSG_ZC`, splice, registered buffers); elsewhere the
 //! implementation copies, as the defaults do. Callers never branch on which happened.
@@ -38,14 +48,18 @@
 //! use std::io;
 //! use std::net::SocketAddr;
 //!
-//! use adaptif_gatotkaca_runtime::net::{GatotkacaNet, GatotkacaStreamRead, GatotkacaStreamWrite, GatotkacaTcpListener, ListenOptions};
+//! use adaptif_gatotkaca_runtime::net::{GatotkacaListener, GatotkacaNet, GatotkacaStreamRead, GatotkacaStreamWrite, ListenOptions};
 //!
-//! async fn echo_once<N: GatotkacaNet>(net: &N, addr: SocketAddr) -> io::Result<()> {
-//!     let listener = net.bind_tcp(addr, ListenOptions::new()).await?;
+//! // Any listener: TCP or Unix.
+//! async fn echo_once<L: GatotkacaListener>(listener: &L) -> io::Result<()> {
 //!     let (mut stream, _peer) = listener.accept().await?;
 //!     let (read, buf) = stream.read(Vec::with_capacity(4096)).await;
 //!     read?;
 //!     stream.write_all(buf).await.0
+//! }
+//!
+//! async fn serve<N: GatotkacaNet>(net: &N, addr: SocketAddr) -> io::Result<()> {
+//!     echo_once(&net.bind_tcp(addr, ListenOptions::new()).await?).await
 //! }
 //! ```
 
@@ -59,7 +73,13 @@ use crate::bytes::GatotkacaBytes;
 use crate::fs::GatotkacaFile;
 pub use crate::io::{GatotkacaAsyncRead, GatotkacaAsyncWrite};
 
-/// TCP and UDP sockets, name resolution and kernel TLS on one implementation.
+/// The address of a Unix-domain socket: a filesystem path, an abstract name (Linux), or unnamed. std's own type, so it costs
+/// nothing to hand to std or tokio, and it is built with [`from_pathname`](UnixSocketAddr::from_pathname) or, on Linux,
+/// `std::os::linux::net::SocketAddrExt::from_abstract_name`.
+#[cfg(unix)]
+pub use std::os::unix::net::SocketAddr as UnixSocketAddr;
+
+/// TCP, UDP and Unix-domain sockets, name resolution and kernel TLS on one implementation.
 ///
 /// Cheap to clone; clones share whatever state the implementation keeps. Every method works from any thread. Sockets it hands
 /// out stay usable after the value that made them is dropped.
@@ -75,13 +95,25 @@ pub trait GatotkacaNet: Clone + Send + Sync + 'static {
     type File: GatotkacaFile<Bytes = Self::Bytes>;
 
     /// A listening TCP socket.
-    type TcpListener: GatotkacaTcpListener<Stream = Self::TcpStream>;
+    type TcpListener: GatotkacaListener<Stream = Self::TcpStream, Addr = SocketAddr>;
 
     /// A connected TCP socket.
     type TcpStream: GatotkacaTcpStream<Bytes = Self::Bytes, File = Self::File>;
 
     /// A UDP socket.
-    type UdpSocket: GatotkacaUdpSocket<Bytes = Self::Bytes>;
+    type UdpSocket: GatotkacaDatagramSocket<Bytes = Self::Bytes, Addr = SocketAddr>;
+
+    /// A listening Unix-domain stream socket.
+    #[cfg(unix)]
+    type UnixListener: GatotkacaListener<Stream = Self::UnixStream, Addr = UnixSocketAddr>;
+
+    /// A connected Unix-domain stream socket.
+    #[cfg(unix)]
+    type UnixStream: GatotkacaUnixStream<Bytes = Self::Bytes, File = Self::File>;
+
+    /// A Unix-domain datagram socket.
+    #[cfg(unix)]
+    type UnixDatagram: GatotkacaDatagramSocket<Bytes = Self::Bytes, Addr = UnixSocketAddr>;
 
     /// The server TLS configuration [`accept_tls`](Self::accept_tls) runs. Built by the implementation's own constructors
     /// (for example from a rustls `ServerConfig`); this crate never looks inside it.
@@ -90,7 +122,7 @@ pub trait GatotkacaNet: Clone + Send + Sync + 'static {
     /// A server TLS stream, from [`accept_tls`](Self::accept_tls).
     type TlsStream: GatotkacaStream<Bytes = Self::Bytes, File = Self::File>;
 
-    /// Binds a TCP listener to `addr`. Port `0` picks a free port; [`local_addr`](GatotkacaTcpListener::local_addr) tells
+    /// Binds a TCP listener to `addr`. Port `0` picks a free port; [`local_addr`](GatotkacaListener::local_addr) tells
     /// which.
     ///
     /// On unix the address is reusable while old connections linger (`SO_REUSEADDR`), as `std::net::TcpListener::bind` sets
@@ -119,6 +151,46 @@ pub trait GatotkacaNet: Clone + Send + Sync + 'static {
     ///
     /// The resolver's error; an unknown name is an error, not an empty list.
     fn resolve(&self, host: &str, port: u16) -> impl Future<Output = io::Result<Vec<SocketAddr>>> + Send;
+
+    /// Binds a Unix-domain stream listener to `addr`: a path, or on Linux an abstract name. The backlog is the
+    /// implementation's default.
+    ///
+    /// As with std, a path that already exists fails with `AddrInUse` (remove a stale socket file first), and dropping the
+    /// listener leaves the file in place. An abstract name needs no cleanup and vanishes with its last socket.
+    ///
+    /// # Errors
+    ///
+    /// The OS error (`AddrInUse`, `NotFound` for a missing directory, `PermissionDenied`), or `InvalidInput` for an unnamed
+    /// address.
+    #[cfg(unix)]
+    fn bind_unix(&self, addr: &UnixSocketAddr) -> impl Future<Output = io::Result<Self::UnixListener>> + Send;
+
+    /// Connects to the Unix-domain stream listener at `addr`.
+    ///
+    /// # Errors
+    ///
+    /// The OS error (`NotFound` for no socket at a path, `ConnectionRefused` for no listener on it).
+    #[cfg(unix)]
+    fn connect_unix(&self, addr: &UnixSocketAddr) -> impl Future<Output = io::Result<Self::UnixStream>> + Send;
+
+    /// A pair of connected, unnamed Unix-domain stream sockets (`socketpair(2)`), for talking to a child process or between
+    /// parts of one. Never waits, so it is not `async`.
+    #[cfg(unix)]
+    fn unix_stream_pair(&self) -> io::Result<(Self::UnixStream, Self::UnixStream)>;
+
+    /// Binds a Unix-domain datagram socket to `addr`: a path, or on Linux an abstract name. A path that already exists fails
+    /// with `AddrInUse`, as for [`bind_unix`](Self::bind_unix).
+    #[cfg(unix)]
+    fn bind_unix_datagram(&self, addr: &UnixSocketAddr) -> impl Future<Output = io::Result<Self::UnixDatagram>> + Send;
+
+    /// An unnamed Unix-domain datagram socket: it can send, and receive replies only once
+    /// [`connect`](GatotkacaDatagramSocket::connect)ed (an unnamed socket cannot be sent to). Never waits.
+    #[cfg(unix)]
+    fn unbound_unix_datagram(&self) -> io::Result<Self::UnixDatagram>;
+
+    /// A pair of connected, unnamed Unix-domain datagram sockets (`socketpair(2)`). Never waits.
+    #[cfg(unix)]
+    fn unix_datagram_pair(&self) -> io::Result<(Self::UnixDatagram, Self::UnixDatagram)>;
 
     /// Runs the server TLS handshake on `stream` with `acceptor`, and returns the encrypted stream.
     ///
@@ -179,19 +251,23 @@ impl ListenOptions {
     }
 }
 
-/// A listening TCP socket, from [`GatotkacaNet::bind_tcp`]. Dropping it closes the socket.
-pub trait GatotkacaTcpListener: Send + Sync + 'static {
+/// A listening stream socket of any family: TCP from [`GatotkacaNet::bind_tcp`], Unix from [`GatotkacaNet::bind_unix`].
+/// Dropping it closes the socket.
+pub trait GatotkacaListener: Send + Sync + 'static {
     /// The connected stream [`accept`](Self::accept) hands out.
-    type Stream: GatotkacaTcpStream;
+    type Stream: GatotkacaStream;
 
-    /// Waits for the next connection, returning it and the peer's address. Several tasks may accept on one listener at once;
-    /// each connection goes to one of them.
+    /// The address type of the family: [`SocketAddr`] or [`UnixSocketAddr`].
+    type Addr: Clone + fmt::Debug + Send + Sync + 'static;
+
+    /// Waits for the next connection, returning it and the peer's address (for a Unix socket usually unnamed: clients rarely
+    /// bind). Several tasks may accept on one listener at once; each connection goes to one of them.
     ///
     /// Cancel-safe: dropping the future before it resolves loses no connection.
-    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, SocketAddr)>> + Send + '_;
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, Self::Addr)>> + Send + '_;
 
     /// The address the listener is bound to.
-    fn local_addr(&self) -> io::Result<SocketAddr>;
+    fn local_addr(&self) -> io::Result<Self::Addr>;
 }
 
 /// The read direction of a stream: poll-based reads plus owned-buffer reads.
@@ -389,7 +465,7 @@ where
     Ok(())
 }
 
-/// A full-duplex byte stream: a TCP connection or a TLS session over one. Dropping it closes the connection.
+/// A full-duplex byte stream: a TCP or Unix-domain connection, or a TLS session over TCP. Dropping it closes the connection.
 pub trait GatotkacaStream: GatotkacaStreamRead + GatotkacaStreamWrite {
     /// The read half from [`into_split`](Self::into_split).
     type ReadHalf: GatotkacaStreamRead;
@@ -408,7 +484,7 @@ pub trait GatotkacaStream: GatotkacaStreamRead + GatotkacaStreamWrite {
     }
 }
 
-/// A connected TCP socket, from [`GatotkacaNet::connect_tcp`] or [`GatotkacaTcpListener::accept`].
+/// A connected TCP socket, from [`GatotkacaNet::connect_tcp`] or a TCP listener's [`accept`](GatotkacaListener::accept).
 pub trait GatotkacaTcpStream: GatotkacaStream {
     /// The local address.
     fn local_addr(&self) -> io::Result<SocketAddr>;
@@ -421,6 +497,47 @@ pub trait GatotkacaTcpStream: GatotkacaStream {
 
     /// Whether `TCP_NODELAY` is set.
     fn nodelay(&self) -> io::Result<bool>;
+}
+
+/// A connected Unix-domain stream socket, from [`GatotkacaNet::connect_unix`], [`GatotkacaNet::unix_stream_pair`] or a Unix
+/// listener's [`accept`](GatotkacaListener::accept).
+///
+/// Zero copy follows the kernel: Linux has no `MSG_ZEROCOPY` for Unix sockets, so [`write_bytes`](GatotkacaStreamWrite::write_bytes)
+/// writes from the shared buffer with one kernel copy (still no user-space copy), while
+/// [`send_file`](GatotkacaStreamWrite::send_file) can splice where the implementation supports it.
+#[cfg(unix)]
+pub trait GatotkacaUnixStream: GatotkacaStream {
+    /// The local address; unnamed for a client or a pair.
+    fn local_addr(&self) -> io::Result<UnixSocketAddr>;
+
+    /// The peer's address; unnamed for a client that did not bind, or a pair.
+    fn peer_addr(&self) -> io::Result<UnixSocketAddr>;
+
+    /// The peer process's credentials, as the kernel recorded them at `connect` (`SO_PEERCRED`, `getpeereid`). The way to
+    /// authenticate a local client without a password.
+    fn peer_cred(&self) -> io::Result<UnixCredentials>;
+}
+
+/// The credentials of a Unix-domain socket's peer, from [`GatotkacaUnixStream::peer_cred`].
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct UnixCredentials {
+    /// The peer's effective user id.
+    pub uid: u32,
+    /// The peer's effective group id.
+    pub gid: u32,
+    /// The peer's process id, where the platform reports it (Linux, Android, macOS, the BSDs with `LOCAL_PEERPID`); `None`
+    /// elsewhere.
+    pub pid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl UnixCredentials {
+    /// Credentials with these ids, for implementations to return.
+    pub fn new(uid: u32, gid: u32, pid: Option<i32>) -> Self {
+        Self { uid, gid, pid }
+    }
 }
 
 /// Why [`GatotkacaNet::accept_tls`] failed, and the socket back when it is untouched.
@@ -456,35 +573,39 @@ impl<S> From<TlsAcceptError<S>> for io::Error {
     }
 }
 
-/// A UDP socket, from [`GatotkacaNet::bind_udp`]. Every method takes `&self`, so tasks can share one socket. Dropping it
-/// closes the socket.
+/// A datagram socket of any family: UDP from [`GatotkacaNet::bind_udp`], Unix from [`GatotkacaNet::bind_unix_datagram`] and
+/// friends. Every method takes `&self`, so tasks can share one socket. Dropping it closes the socket.
 ///
 /// Buffers are owned, as for streams: receives fill spare capacity (a datagram longer than that is truncated, its rest
 /// lost; with no spare capacity the whole datagram is received and dropped), sends send `buf[..]` as one datagram, and the
 /// buffer comes back on success and on error. Implementations receive into the uninitialised spare capacity; nothing is
-/// zeroed first.
-pub trait GatotkacaUdpSocket: Send + Sync + 'static {
+/// zeroed first. Addresses are borrowed, so replying to one peer many times copies nothing.
+pub trait GatotkacaDatagramSocket: Send + Sync + 'static {
     /// The shared byte buffer the zero-copy sends take.
     type Bytes: GatotkacaBytes;
 
-    /// The local address.
-    fn local_addr(&self) -> io::Result<SocketAddr>;
+    /// The address type of the family: [`SocketAddr`] or [`UnixSocketAddr`].
+    type Addr: Clone + fmt::Debug + Send + Sync + 'static;
+
+    /// The local address; unnamed for an unbound Unix socket.
+    fn local_addr(&self) -> io::Result<Self::Addr>;
 
     /// The address set by [`connect`](Self::connect).
     ///
     /// # Errors
     ///
     /// `NotConnected` if the socket is not connected.
-    fn peer_addr(&self) -> io::Result<SocketAddr>;
+    fn peer_addr(&self) -> io::Result<Self::Addr>;
 
     /// Sets the default destination for [`send`](Self::send), and receives only from it.
-    fn connect(&self, addr: SocketAddr) -> impl Future<Output = io::Result<()>> + Send + '_;
+    fn connect<'a>(&'a self, addr: &'a Self::Addr) -> impl Future<Output = io::Result<()>> + Send + 'a;
 
     /// Sends `buf` to `addr` as one datagram, returning the count sent.
-    fn send_to(&self, buf: Vec<u8>, addr: SocketAddr) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send + '_;
+    fn send_to<'a>(&'a self, buf: Vec<u8>, addr: &'a Self::Addr) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send + 'a;
 
-    /// Receives one datagram into `buf`'s spare capacity, returning its length and sender.
-    fn recv_from(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<(usize, SocketAddr)>, Vec<u8>)> + Send + '_;
+    /// Receives one datagram into `buf`'s spare capacity, returning its length and sender (unnamed for an unbound Unix
+    /// sender).
+    fn recv_from(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<(usize, Self::Addr)>, Vec<u8>)> + Send + '_;
 
     /// Sends `buf` to the connected peer.
     fn send(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send + '_;
@@ -492,7 +613,12 @@ pub trait GatotkacaUdpSocket: Send + Sync + 'static {
     /// Receives one datagram from the connected peer into `buf`'s spare capacity.
     fn recv(&self, buf: Vec<u8>) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> + Send + '_;
 
-    /// Sends `buf` to `addr` as one datagram, letting the kernel read its pages directly where it can (`SENDMSG_ZC`). Behaves
-    /// as [`send_to`](Self::send_to) otherwise; the implementation keeps its own clone while the kernel needs the pages.
-    fn send_bytes_to(&self, buf: Self::Bytes, addr: SocketAddr) -> impl Future<Output = (io::Result<usize>, Self::Bytes)> + Send + '_;
+    /// Sends `buf` to `addr` as one datagram, letting the kernel read its pages directly where it can (`SENDMSG_ZC` on UDP;
+    /// Unix sockets have no zero copy, and send from the shared buffer with one kernel copy). Behaves as
+    /// [`send_to`](Self::send_to) otherwise; the implementation keeps its own clone while the kernel needs the pages.
+    fn send_bytes_to<'a>(
+        &'a self,
+        buf: Self::Bytes,
+        addr: &'a Self::Addr,
+    ) -> impl Future<Output = (io::Result<usize>, Self::Bytes)> + Send + 'a;
 }

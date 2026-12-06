@@ -1500,8 +1500,8 @@ mod network {
     use super::*;
     use crate::fs::GatotkacaFs;
     use crate::net::{
-        GatotkacaAsyncRead, GatotkacaAsyncWrite, GatotkacaNet, GatotkacaStream, GatotkacaStreamRead, GatotkacaStreamWrite,
-        GatotkacaTcpListener, GatotkacaTcpStream, GatotkacaUdpSocket, ListenOptions,
+        GatotkacaAsyncRead, GatotkacaAsyncWrite, GatotkacaDatagramSocket, GatotkacaListener, GatotkacaNet, GatotkacaStream,
+        GatotkacaStreamRead, GatotkacaStreamWrite, GatotkacaTcpStream, ListenOptions,
     };
 
     fn any_port() -> SocketAddr {
@@ -1600,8 +1600,7 @@ mod network {
 
     /// One task writes 4 MiB through `poll_write` while another echoes through split halves: more than the socket buffers
     /// hold, so it only finishes if reading and writing run at once.
-    async fn split_echo<N: GatotkacaNet, H: GatotkacaRuntimeHandle>(net: N, handle: H) {
-        let (client, server) = pair(&net).await;
+    async fn split_echo<S: GatotkacaStream, H: GatotkacaRuntimeHandle>(client: S, server: S, handle: H) {
         let (mut server_read, mut server_write) = server.into_split();
         let echo = handle.spawn(async move {
             let mut buf = Vec::with_capacity(32 * 1024);
@@ -1650,20 +1649,21 @@ mod network {
     #[test]
     fn split_halves_read_and_write_at_once() {
         let (rt, net) = setup();
-        rt.block_on(split_echo(net, rt.handle()));
+        rt.block_on(async {
+            let (client, server) = pair(&net).await;
+            split_echo(client, server, rt.handle()).await;
+        });
     }
 
-    async fn zero_copy_writes<N: GatotkacaNet, F: GatotkacaFs<File = N::File>>(net: N, fs: F) {
-        let contents = pattern(200_000);
-        let file_on_disk = TempFile::new("send-file", &contents);
-        let file = fs.open(&file_on_disk.0).await.unwrap();
-
-        let (mut client, mut server) = pair(&net).await;
-        let payload = N::Bytes::from(pattern(1024 * 1024));
+    /// `write_bytes`, `write_bytes_vectored` and `send_file` from `client`, read to the end on `server`: every byte arrives, in
+    /// order, on any stream family.
+    async fn zero_copy_exchange<S: GatotkacaStream>(mut client: S, mut server: S, file: &S::File, contents: &[u8]) {
+        type B<S> = <S as GatotkacaStreamWrite>::Bytes;
+        let payload = B::<S>::from(pattern(1024 * 1024));
         // A header and a body, with empty buffers around them, and more buffers than one vectored call takes.
-        let mut parts = vec![N::Bytes::default(), N::Bytes::from(&b"HTTP/1.1 200 OK\r\n\r\n"[..]), N::Bytes::default()];
-        parts.extend((0..40u8).map(|i| N::Bytes::from(vec![i; 1000 + usize::from(i)])));
-        parts.push(N::Bytes::default());
+        let mut parts = vec![B::<S>::default(), B::<S>::from(&b"HTTP/1.1 200 OK\r\n\r\n"[..]), B::<S>::default()];
+        parts.extend((0..40u8).map(|i| B::<S>::from(vec![i; 1000 + usize::from(i)])));
+        parts.push(B::<S>::default());
         let reader = async move { read_all(&mut server).await };
         let writer = async {
             let (written, back) = client.write_bytes(payload.clone()).await;
@@ -1672,8 +1672,8 @@ mod network {
             let (written, back) = client.write_bytes_vectored(parts.clone()).await;
             written.unwrap();
             assert_eq!(back.len(), parts.len(), "the buffers come back");
-            client.send_file(&file, 1000, 150_000).await.unwrap();
-            client.send_file(&file, 0, 0).await.unwrap();
+            client.send_file(file, 1000, 150_000).await.unwrap();
+            client.send_file(file, 0, 0).await.unwrap();
             client.shutdown().await.unwrap();
         };
         let (received, ()) = tokio::join!(reader, writer);
@@ -1681,6 +1681,14 @@ mod network {
         parts.iter().for_each(|part| expected.extend_from_slice(part));
         expected.extend_from_slice(&contents[1000..151_000]);
         assert!(received == expected, "zero-copy writes sent other bytes");
+    }
+
+    async fn zero_copy_writes<N: GatotkacaNet, F: GatotkacaFs<File = N::File>>(net: N, fs: F) {
+        let contents = pattern(200_000);
+        let file_on_disk = TempFile::new("send-file", &contents);
+        let file = fs.open(&file_on_disk.0).await.unwrap();
+        let (client, server) = pair(&net).await;
+        zero_copy_exchange(client, server, &file, &contents).await;
 
         // A range past the end of the file fails rather than hanging; one past `u64::MAX` is refused before any I/O.
         let (mut client, _server) = pair(&net).await;
@@ -1849,13 +1857,13 @@ mod network {
             let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
             assert_eq!(a.peer_addr().unwrap_err().kind(), io::ErrorKind::NotConnected);
 
-            let (sent, back) = a.send_to(b"one".to_vec(), b_addr).await;
+            let (sent, back) = a.send_to(b"one".to_vec(), &b_addr).await;
             assert_eq!((sent.unwrap(), back.as_slice()), (3, &b"one"[..]));
             let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
             assert_eq!(received.unwrap(), (3, a_addr));
             assert_eq!(buf, b"one");
 
-            let (sent, back) = a.send_bytes_to(N::Bytes::from(&b"zero copy"[..]), b_addr).await;
+            let (sent, back) = a.send_bytes_to(N::Bytes::from(&b"zero copy"[..]), &b_addr).await;
             assert_eq!((sent.unwrap(), &back[..]), (9, &b"zero copy"[..]));
             // A datagram longer than the spare capacity is cut short.
             let (received, buf) = b.recv_from(Vec::with_capacity(4)).await;
@@ -1864,7 +1872,7 @@ mod network {
 
             // With no spare capacity the datagram is received and dropped whole; the next one arrives intact.
             for message in [&b"dropped"[..], b"kept"] {
-                let (sent, _) = a.send_to(message.to_vec(), b_addr).await;
+                let (sent, _) = a.send_to(message.to_vec(), &b_addr).await;
                 sent.unwrap();
             }
             let (received, buf) = b.recv_from(Vec::new()).await;
@@ -1873,8 +1881,8 @@ mod network {
             assert_eq!(received.unwrap().0, 4);
             assert_eq!(buf, b"kept");
 
-            a.connect(b_addr).await.unwrap();
-            b.connect(a_addr).await.unwrap();
+            a.connect(&b_addr).await.unwrap();
+            b.connect(&a_addr).await.unwrap();
             assert_eq!(a.peer_addr().unwrap(), b_addr);
             let (sent, _) = b.send(b"two".to_vec()).await;
             sent.unwrap();
@@ -1900,6 +1908,274 @@ mod network {
             assert!(local.iter().all(|addr| addr.ip().is_loopback() && addr.port() == 80) && !local.is_empty());
             assert!(net.resolve("no-such-host.invalid", 80).await.is_err());
         });
+    }
+
+    /// Accepts one connection on any listener and echoes it until end of stream: the same code for TCP and Unix.
+    async fn echo_one<L: GatotkacaListener>(listener: &L) -> L::Addr {
+        let (mut stream, peer) = listener.accept().await.unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            let (read, back) = stream.read(buf).await;
+            buf = back;
+            if read.unwrap() == 0 {
+                break;
+            }
+            let (written, back) = stream.write_all(buf).await;
+            buf = back;
+            written.unwrap();
+        }
+        stream.shutdown().await.unwrap();
+        peer
+    }
+
+    /// Sends `message` on `client`, closes its write side, and returns everything echoed back.
+    async fn echo_through<S: GatotkacaStream>(mut client: S, message: &[u8]) -> Vec<u8> {
+        let (written, _) = client.write_all(message.to_vec()).await;
+        written.unwrap();
+        client.shutdown().await.unwrap();
+        read_all(&mut client).await
+    }
+
+    async fn tcp_accept_loop<N: GatotkacaNet>(net: N) {
+        let listener = net.bind_tcp(any_port(), ListenOptions::new()).await.unwrap();
+        let client = net.connect_tcp(listener.local_addr().unwrap()).await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+        let (peer, echoed) = tokio::join!(echo_one(&listener), echo_through(client, b"tcp"));
+        assert_eq!((peer, echoed.as_slice()), (client_addr, &b"tcp"[..]));
+    }
+
+    #[test]
+    fn one_accept_loop_serves_tcp() {
+        let (rt, net) = setup();
+        rt.block_on(tcp_accept_loop(net));
+    }
+
+    #[cfg(unix)]
+    mod unix {
+        use std::os::unix::fs::FileTypeExt;
+
+        use std::future::Future;
+
+        use super::*;
+        use crate::net::{GatotkacaUnixStream, UnixSocketAddr};
+
+        /// A fresh directory for socket files, removed on drop. Short, as socket paths are limited to about 100 bytes.
+        struct SocketDir(PathBuf);
+
+        impl SocketDir {
+            fn new(name: &str) -> Self {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+                let dir = std::env::temp_dir().join(format!("gk-{}-{name}-{unique}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                Self(dir)
+            }
+
+            fn addr(&self, name: &str) -> UnixSocketAddr {
+                UnixSocketAddr::from_pathname(self.0.join(name)).unwrap()
+            }
+        }
+
+        impl Drop for SocketDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// A Linux abstract name no other test or process uses.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn abstract_addr(name: &str) -> UnixSocketAddr {
+            use std::os::linux::net::SocketAddrExt;
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+            UnixSocketAddr::from_abstract_name(format!("gatotkaca-{}-{name}-{unique}", std::process::id())).unwrap()
+        }
+
+        /// Runs `check` with the reference net on a fresh runtime. The checks are generic over `GatotkacaNet`, so only the
+        /// facade's methods are in reach: tokio's own inherent methods of the same names cannot stand in for them.
+        fn on_net<C, Fut>(check: C)
+        where
+            C: FnOnce(TokioNet, TokioFs) -> Fut,
+            Fut: Future<Output = ()>,
+        {
+            let (rt, net) = setup();
+            let fs = TokioFs::new(rt.handle());
+            rt.block_on(check(net, fs));
+        }
+
+        async fn paths<N: GatotkacaNet>(net: N) {
+            let dir = SocketDir::new("path");
+            let addr = dir.addr("echo.sock");
+            let listener = net.bind_unix(&addr).await.unwrap();
+            assert_eq!(listener.local_addr().unwrap().as_pathname(), addr.as_pathname());
+            assert!(std::fs::metadata(addr.as_pathname().unwrap()).unwrap().file_type().is_socket());
+            let client = net.connect_unix(&addr).await.unwrap();
+            assert!(client.local_addr().unwrap().is_unnamed(), "a client that did not bind is unnamed");
+            assert_eq!(client.peer_addr().unwrap().as_pathname(), addr.as_pathname());
+            let (peer, echoed) = tokio::join!(echo_one(&listener), echo_through(client, b"unix"));
+            assert!(peer.is_unnamed());
+            assert_eq!(echoed, b"unix");
+
+            // As with std: the file stays after the listener, and binding over it is refused.
+            drop(listener);
+            assert!(matches!(net.bind_unix(&addr).await, Err(error) if error.kind() == io::ErrorKind::AddrInUse));
+        }
+
+        #[test]
+        fn one_accept_loop_serves_unix_paths() {
+            on_net(|net, _| paths(net));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        async fn abstract_names<N: GatotkacaNet>(net: N) {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = abstract_addr("stream");
+            let listener = net.bind_unix(&addr).await.unwrap();
+            assert_eq!(listener.local_addr().unwrap().as_abstract_name(), addr.as_abstract_name());
+            let client = net.connect_unix(&addr).await.unwrap();
+            let (_, echoed) = tokio::join!(echo_one(&listener), echo_through(client, b"abstract"));
+            assert_eq!(echoed, b"abstract");
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[test]
+        fn abstract_names_need_no_file() {
+            on_net(|net, _| abstract_names(net));
+        }
+
+        async fn bad_addresses<N: GatotkacaNet>(net: N) {
+            let dir = SocketDir::new("bad");
+            let missing = net.connect_unix(&dir.addr("missing.sock")).await;
+            assert!(matches!(missing, Err(error) if error.kind() == io::ErrorKind::NotFound));
+            let unnamed = net.unbound_unix_datagram().unwrap().local_addr().unwrap();
+            assert!(unnamed.is_unnamed());
+            assert!(matches!(net.bind_unix(&unnamed).await, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+            assert!(matches!(net.bind_unix_datagram(&unnamed).await, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        }
+
+        #[test]
+        fn bad_addresses_are_errors() {
+            on_net(|net, _| bad_addresses(net));
+        }
+
+        async fn credentials<N: GatotkacaNet>(net: N) {
+            let (client, server) = net.unix_stream_pair().unwrap();
+            let cred = server.peer_cred().unwrap();
+            // SAFETY: `getuid` and `getgid` only read the calling process's ids; they cannot fail.
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            assert_eq!((cred.uid, cred.gid), (uid, gid));
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            assert_eq!(cred.pid, Some(std::process::id() as i32));
+            assert_eq!(client.peer_cred().unwrap(), cred);
+            assert!(!client.is_kernel_tls());
+        }
+
+        #[test]
+        fn peer_credentials_are_this_process() {
+            on_net(|net, _| credentials(net));
+        }
+
+        #[test]
+        fn split_pair_reads_and_writes_at_once() {
+            let (rt, net) = setup();
+            let (client, server) = GatotkacaNet::unix_stream_pair(&net).unwrap();
+            rt.block_on(split_echo(client, server, rt.handle()));
+        }
+
+        async fn zero_copy_unix<N: GatotkacaNet, F: GatotkacaFs<File = N::File>>(net: N, fs: F) {
+            let contents = pattern(200_000);
+            let file_on_disk = TempFile::new("unix-send-file", &contents);
+            let file = fs.open(&file_on_disk.0).await.unwrap();
+            let (client, server) = net.unix_stream_pair().unwrap();
+            zero_copy_exchange(client, server, &file, &contents).await;
+        }
+
+        #[test]
+        fn zero_copy_calls_deliver_every_byte_over_unix() {
+            on_net(zero_copy_unix);
+        }
+
+        async fn datagram_paths<N: GatotkacaNet>(net: N) {
+            let dir = SocketDir::new("dgram");
+            let (a_addr, b_addr) = (dir.addr("a.sock"), dir.addr("b.sock"));
+            let a = net.bind_unix_datagram(&a_addr).await.unwrap();
+            let b = net.bind_unix_datagram(&b_addr).await.unwrap();
+            assert_eq!(a.peer_addr().unwrap_err().kind(), io::ErrorKind::NotConnected);
+
+            let (sent, back) = a.send_to(b"one".to_vec(), &b_addr).await;
+            assert_eq!((sent.unwrap(), back.as_slice()), (3, &b"one"[..]));
+            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
+            let (read, from) = received.unwrap();
+            assert_eq!((read, buf.as_slice()), (3, &b"one"[..]));
+            assert_eq!(from.as_pathname(), a_addr.as_pathname(), "the sender's path, so b can reply");
+
+            // Reply to the address just received, borrowed.
+            let (sent, back) = b.send_bytes_to(N::Bytes::from(&b"reply"[..]), &from).await;
+            assert_eq!((sent.unwrap(), &back[..]), (5, &b"reply"[..]));
+            // Truncated to the spare capacity; with none, dropped whole, and the next arrives intact.
+            let (received, buf) = a.recv_from(Vec::with_capacity(2)).await;
+            assert_eq!((received.unwrap().0, buf.as_slice()), (2, &b"re"[..]));
+            for message in [&b"dropped"[..], b"kept"] {
+                let (sent, _) = b.send_to(message.to_vec(), &a_addr).await;
+                sent.unwrap();
+            }
+            let (received, buf) = a.recv_from(Vec::new()).await;
+            assert_eq!((received.unwrap().0, buf.len()), (0, 0));
+            let (received, buf) = a.recv(Vec::with_capacity(64)).await;
+            assert_eq!((received.unwrap(), buf.as_slice()), (4, &b"kept"[..]));
+
+            // An unbound sender is unnamed, and a connected one uses `send`.
+            let anonymous = net.unbound_unix_datagram().unwrap();
+            anonymous.connect(&b_addr).await.unwrap();
+            assert_eq!(anonymous.peer_addr().unwrap().as_pathname(), b_addr.as_pathname());
+            let (sent, _) = anonymous.send(b"anon".to_vec()).await;
+            sent.unwrap();
+            let (received, _) = b.recv_from(Vec::with_capacity(64)).await;
+            assert!(received.unwrap().1.is_unnamed());
+        }
+
+        #[test]
+        fn unix_datagrams_on_paths() {
+            on_net(|net, _| datagram_paths(net));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        async fn datagram_abstract<N: GatotkacaNet>(net: N) {
+            use std::os::linux::net::SocketAddrExt;
+            let (a_addr, b_addr) = (abstract_addr("dgram-a"), abstract_addr("dgram-b"));
+            let a = net.bind_unix_datagram(&a_addr).await.unwrap();
+            let b = net.bind_unix_datagram(&b_addr).await.unwrap();
+            let (sent, _) = a.send_to(b"abstract".to_vec(), &b_addr).await;
+            sent.unwrap();
+            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
+            let (_, from) = received.unwrap();
+            assert_eq!((buf.as_slice(), from.as_abstract_name()), (&b"abstract"[..], a_addr.as_abstract_name()));
+            a.connect(&b_addr).await.unwrap();
+            let (sent, _) = a.send(b"connected".to_vec()).await;
+            sent.unwrap();
+            let (received, buf) = b.recv(Vec::with_capacity(64)).await;
+            assert_eq!((received.unwrap(), buf.as_slice()), (9, &b"connected"[..]));
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[test]
+        fn unix_datagrams_on_abstract_names() {
+            on_net(|net, _| datagram_abstract(net));
+        }
+
+        async fn datagram_pair<N: GatotkacaNet>(net: N) {
+            let (a, b) = net.unix_datagram_pair().unwrap();
+            let (sent, _) = a.send(b"ping".to_vec()).await;
+            sent.unwrap();
+            let (received, buf) = b.recv(Vec::with_capacity(16)).await;
+            assert_eq!((received.unwrap(), buf.as_slice()), (4, &b"ping"[..]));
+        }
+
+        #[test]
+        fn unix_datagram_pair_is_connected() {
+            on_net(|net, _| datagram_pair(net));
+        }
     }
 
     #[cfg(unix)]

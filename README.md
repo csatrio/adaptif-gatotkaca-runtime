@@ -93,7 +93,7 @@ shutdown: refuse new work ─▶ cancel shutdown token ─▶ wait up to timeout
 | `readiness` | `RawSource`, `GatotkacaReadiness`, `GatotkacaRegistration` |
 | `task_local` | `GatotkacaTaskLocal` |
 | `fs` | `GatotkacaFs`, `GatotkacaFile`, `GatotkacaReadDir`, `GatotkacaDirEntry`, `OpenOptions`: `std::fs`, asynchronous, with owned buffers and zero-copy positional reads; standalone from the handle |
-| `net` | `GatotkacaNet`, `GatotkacaTcpListener`, `GatotkacaStream` (+ `Read` / `Write` halves), `GatotkacaTcpStream`, `GatotkacaUdpSocket`, `ListenOptions`, `TlsAcceptError`: sockets with poll-based and owned-buffer I/O, zero-copy sends and kernel TLS; standalone from the handle |
+| `net` | `GatotkacaNet`, `GatotkacaListener`, `GatotkacaStream` (+ `Read` / `Write` halves), `GatotkacaTcpStream`, `GatotkacaUnixStream`, `GatotkacaDatagramSocket`, `ListenOptions`, `UnixSocketAddr`, `UnixCredentials`, `TlsAcceptError`: TCP, UDP and Unix-domain sockets with poll-based and owned-buffer I/O, zero-copy sends and kernel TLS; standalone from the handle |
 | `io` | `GatotkacaAsyncRead`, `GatotkacaAsyncWrite`: tokio-style poll traits |
 | `bytes` | `GatotkacaBytes`: the interface of `bytes::Bytes`, so zero-copy buffers need no dependency |
 | crate root | `declare_runtime!` |
@@ -113,7 +113,9 @@ Guarantees every implementation provides:
 
 ## Networking and zero copy
 
-`net` is chosen next to the runtime, like `fs`. Streams offer both styles: tokio-style `poll_read` / `poll_write` for
+`net` is chosen next to the runtime, like `fs`. It covers TCP, UDP and, on unix targets, Unix-domain sockets (paths and Linux
+abstract names, peer credentials, socket pairs). Listeners and datagram sockets share one trait per kind across families, so
+an accept loop written once serves TCP and Unix alike. Streams offer both styles: tokio-style `poll_read` / `poll_write` for
 protocol stacks, and owned buffers (`read(Vec)`, `write_all(Vec)`, which return the buffer) for completion-based executors.
 The zero-copy calls take shared buffers (`GatotkacaBytes`) or a file:
 

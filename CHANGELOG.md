@@ -12,12 +12,28 @@ Checked every trait against the monoio-gatotkaca-zc engine and tokio, removed wh
 
 ### Added
 
+- Unix-domain sockets in `net` (unix targets), completing TCP, UDP and Unix:
+  - `GatotkacaNet::bind_unix`, `connect_unix`, `unix_stream_pair`, `bind_unix_datagram`, `unbound_unix_datagram` and
+    `unix_datagram_pair`, with the associated types `UnixListener`, `UnixStream` and `UnixDatagram`.
+  - Addresses are std's `std::os::unix::net::SocketAddr`, re-exported as `UnixSocketAddr`: paths and, on Linux, abstract
+    names, in one type that tokio wraps at no cost and monoio converts with one fixed-size copy.
+  - `GatotkacaUnixStream`: local and peer addresses, and `peer_cred` returning `UnixCredentials` (uid, gid, pid).
+  - Streams get everything TCP streams have (poll and owned I/O, `write_bytes(_vectored)`, `send_file`, `into_split`).
+    Linux has no zero copy on Unix sockets, so the zero-copy calls send from the shared buffer with one kernel copy.
+- Reference: tokio's Unix types. Unix datagram `send_to` and `connect` use std's address-based calls on a borrowed view of
+  the descriptor inside tokio's `async_io`, so abstract names work with no extra syscall.
+
 - `GatotkacaStreamWrite::write_bytes_vectored(Vec<Bytes>)`: header and body in one send (`writev`, a `SEND_ZC` chain). The
   default writes up to 32 slices per `poll_write_vectored` from a stack array, with no allocation per call.
 - `GatotkacaNet::File` and `GatotkacaStreamWrite::File`: the file type `send_file` sends from, paired with the `fs`
   implementation like `Bytes`.
 
 ### Changed
+
+- `GatotkacaTcpListener` is now `GatotkacaListener`, with an associated `Addr` (`SocketAddr` for TCP, `UnixSocketAddr` for
+  Unix): one accept loop serves both. Its `Stream` is any `GatotkacaStream`.
+- `GatotkacaUdpSocket` is now `GatotkacaDatagramSocket`, with an associated `Addr`; `connect`, `send_to` and `send_bytes_to`
+  borrow the address (`&Self::Addr`), so replying to one peer many times copies nothing.
 
 - `GatotkacaDeadline` is pinned, like tokio's `Sleep` and monoio's `Deadline` underneath it: every method takes
   `self: Pin<&mut Self>` (`is_armed` takes `&self`), and the `Unpin` and `Sync` bounds are gone. Neither engine has to box
