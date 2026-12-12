@@ -16,6 +16,9 @@ include = ["/src/**/*.rs", "/README.md", "/CHANGELOG.md", "/AGENTS.md", "/LICENS
 [dependencies]
 # The shared buffer of the zero-copy calls; re-exported as `adaptif_gatotkaca_runtime::bytes`. 1.9 has `Bytes::from_owner`.
 bytes = "1.9"
+# The blocking executor interface (`BlockingExecutor`), which `GatotkacaRuntimeHandle::BlockingPool` implements. Trait only:
+# `default-features = false` keeps the pool and its `crossbeam-utils` out, so this crate still ships no executor.
+adaptif-gatotkaca-threadpool = { version = "0.4.0", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "signal", "net", "io-util"] }

@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use adaptif_gatotkaca_threadpool::BlockingExecutor;
+
 use crate::bytes::Bytes;
 use crate::cancellation::GatotkacaCancellationToken;
 use crate::runtime::{GatotkacaJoinHandle, GatotkacaRuntime, GatotkacaRuntimeHandle, OwnedRuntime, ShutdownResult};
@@ -51,6 +53,35 @@ fn handle_spawns_blocking_work() {
     let handle = rt.handle();
     let task = GatotkacaRuntimeHandle::spawn_blocking(&handle, || "ran");
     assert_eq!(rt.block_on(task).unwrap(), "ran");
+}
+
+/// Generic over the thread pool interface, as code written against it is.
+fn spawn_on_pool<E: BlockingExecutor, R: Send + 'static>(pool: &E, work: impl FnOnce() -> R + Send + 'static) -> E::Handle<R> {
+    pool.spawn(work)
+}
+
+#[test]
+fn blocking_pool_runs_work_through_the_thread_pool_interface() {
+    let rt = runtime();
+    let pool = rt.handle().blocking_pool();
+    assert_eq!(rt.block_on(spawn_on_pool(&pool, || 21 * 2)).unwrap(), 42);
+}
+
+#[test]
+fn blocking_pool_follows_shutdown() {
+    let rt = runtime();
+    let pool = rt.handle().blocking_pool();
+    assert!(!pool.is_shutdown());
+    assert!(!pool.is_my_pool());
+    assert_eq!(rt.shutdown(None), ShutdownResult::Clean);
+    assert!(pool.is_shutdown());
+    // Refused after shutdown: the work never runs, and the handle resolves to an error.
+    let ran = Arc::new(AtomicBool::new(false));
+    let seen = ran.clone();
+    let task = pool.spawn(move || seen.store(true, Ordering::SeqCst));
+    let other = tokio::runtime::Runtime::new().unwrap();
+    assert!(other.block_on(task).is_err());
+    assert!(!ran.load(Ordering::SeqCst));
 }
 
 #[test]

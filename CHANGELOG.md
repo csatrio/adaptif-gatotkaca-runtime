@@ -7,8 +7,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `GatotkacaRuntimeHandle::blocking_pool()`, with the associated type `BlockingPool`: the runtime's blocking pool as
+  `adaptif_gatotkaca_threadpool::BlockingExecutor`. Code written against the thread pool interface runs its blocking work on the
+  runtime. An implementation shares its own pool (monoio's `GkThreadPool`) or adapts its `spawn_blocking` (tokio). `is_shutdown`
+  follows the runtime's shutdown, and `spawn` is refused after shutdown as `spawn_blocking` is.
+- `adaptif-gatotkaca-threadpool` is a dependency with `default-features = false`: the trait only, no pool.
+
 ### Changed
 
+- Breaking for implementors: `GatotkacaRuntimeHandle` has the new associated type `BlockingPool` and the method `blocking_pool`.
+  Every handle implements them (see Added).
 - Breaking for implementors and callers: the stat calls return an associated `Metadata` type instead of std's. `GatotkacaFs`,
   `GatotkacaFile` and `GatotkacaDirEntry` each have `type Metadata: GatotkacaMetadata`. The new trait `GatotkacaMetadata`
   has `len`, `is_dir`, `is_file`, `is_symlink`, `readonly`, `modified`, `accessed` and `created`. std's `Metadata` implements

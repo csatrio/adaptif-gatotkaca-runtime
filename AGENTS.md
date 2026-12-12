@@ -10,8 +10,9 @@ source of truth; this file is the map.
 ## Ground rules
 
 - **Interface only.** No executor in `[dependencies]`, and no implementation ships in this crate, not even behind a feature.
-  The one dependency is `bytes`, whose `Bytes` is the shared buffer of the zero-copy calls (re-exported as `crate::bytes`).
-  tokio and tokio-util are dev-dependencies, used to prove the traits fit a real executor.
+  The dependencies are `bytes`, whose `Bytes` is the shared buffer of the zero-copy calls (re-exported as `crate::bytes`), and
+  `adaptif-gatotkaca-threadpool` with `default-features = false`, for the `BlockingExecutor` trait that `blocking_pool` names.
+  The pool itself is never compiled here. tokio and tokio-util are dev-dependencies, used to prove the traits fit a real executor.
 - **No `dyn`.** Every trait is generic, with associated types and `impl Future` returns. Calls go straight to the executor. Do
   not add object-safe variants, boxing, or `Box<dyn Future>`.
 - **`std` types and `bytes::Bytes` only** in public signatures (`Future`, `Duration`, `Instant`, `io::Result`, `RawFd` /
@@ -26,7 +27,7 @@ source of truth; this file is the map.
 | Path | Contents |
 |---|---|
 | `src/lib.rs` | Crate docs, module list and the `bytes` re-export. Keep it thin. |
-| `src/runtime.rs` | `OwnedRuntime`, `GatotkacaRuntime<R>`, `ShutdownResult`, `GatotkacaRuntimeHandle`, `GatotkacaJoinHandle` |
+| `src/runtime.rs` | `OwnedRuntime`, `GatotkacaRuntime<R>`, `ShutdownResult`, `GatotkacaRuntimeHandle` (with `blocking_pool`), `GatotkacaJoinHandle` |
 | `src/timers.rs` | `GatotkacaTimer`, `GatotkacaInterval`, `GatotkacaTimerTask`, `GatotkacaDeadline`, `DeadlineTimeout`, `DeadlineElapsed` |
 | `src/cancellation.rs` | `GatotkacaCancellationToken` |
 | `src/signals.rs` | `Signal`, `GatotkacaSignals`, `GatotkacaSignalListener` |
@@ -90,6 +91,7 @@ Define these types, usually in your own crate:
 |---|---|---|
 | runtime | `OwnedRuntime` | `TokioRuntime` (runtime in an `RwLock<Option<_>>`, so `shutdown(&self)` can take it) |
 | handle | `GatotkacaRuntimeHandle` and usually `GatotkacaTimer` | `TokioHandle` (handle plus shared shutdown state) |
+| blocking pool | `BlockingExecutor` (from `adaptif-gatotkaca-threadpool`), the `BlockingPool` type | `TokioBlockingPool`: `spawn_blocking` behind the trait; `is_shutdown` from the handle's shared state |
 | join handle | `GatotkacaJoinHandle` + `Future<Output = Result<T, JoinError>>` | `tokio::task::JoinHandle<T>` |
 | join error | `std::error::Error + Send + Sync` | `tokio::task::JoinError` |
 | sleep, timeout, elapsed | futures and error | `tokio::time::{Sleep, Timeout, error::Elapsed}` |
@@ -116,6 +118,11 @@ Consumers rely on these, so every executor has to behave the same way. The tests
   on later calls. Started blocking work cannot be aborted.
 - After shutdown begins, `spawn` and `spawn_blocking` return join handles that resolve to a cancellation error. The work never
   runs.
+
+**Blocking pool**
+- `blocking_pool()` is the runtime's blocking work as `BlockingExecutor`. Its `spawn` is `spawn_blocking`: tracked by shutdown,
+  refused after shutdown begins. `spawn_mandatory` may run work still queued at shutdown, where the implementation can promise it.
+  `is_my_pool` is `false` on every handle; `is_shutdown` follows the runtime.
 
 **Handle and join handles**
 - A panic in spawned work becomes a `JoinError`. The runtime keeps running.

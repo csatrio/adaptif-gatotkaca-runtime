@@ -6,6 +6,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use adaptif_gatotkaca_threadpool::BlockingExecutor;
+
 use crate::cancellation::GatotkacaCancellationToken;
 use crate::readiness::GatotkacaReadiness;
 use crate::signals::GatotkacaSignals;
@@ -106,6 +108,10 @@ pub trait GatotkacaRuntimeHandle: Clone + Send + Sync + 'static {
     /// The future returned by [`unconstrained`](Self::unconstrained). It is `Send` when `F` is, for a concrete handle.
     type Unconstrained<F: Future>: Future<Output = F::Output>;
 
+    /// The blocking pool this runtime hands out, through the thread pool interface of `adaptif-gatotkaca-threadpool`
+    /// ([`blocking_pool`](Self::blocking_pool)).
+    type BlockingPool: BlockingExecutor + Clone + Send + Sync + 'static;
+
     /// Spawns `future` on the underlying runtime.
     fn spawn<F>(&self, future: F) -> Self::JoinHandle<F::Output>
     where
@@ -117,6 +123,16 @@ pub trait GatotkacaRuntimeHandle: Clone + Send + Sync + 'static {
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static;
+
+    /// The runtime's blocking pool, as the thread pool interface ([`BlockingExecutor`]). Code written against that interface runs
+    /// its blocking work on this runtime, and the implementation may share its own pool or adapt its `spawn_blocking`.
+    ///
+    /// Its `spawn` is [`spawn_blocking`](Self::spawn_blocking): the work is tracked by [`shutdown`](OwnedRuntime::shutdown), and
+    /// work spawned after shutdown has begun is cancelled before it runs. `spawn_mandatory` is where an implementation may promise
+    /// more: work still queued at shutdown runs instead of being cancelled. `is_my_pool` is `false`, since every handle shares the
+    /// pool and only the runtime's shutdown ends it. `is_shutdown` follows [`shutdown`](OwnedRuntime::shutdown). The handle is
+    /// cheap to take: it is a clone of the implementation's pool, or of its handle.
+    fn blocking_pool(&self) -> Self::BlockingPool;
 
     /// Spawns a future that is not `Send`, pinned to one thread for its whole life.
     ///

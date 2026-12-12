@@ -17,6 +17,8 @@ use tokio::time::{Interval, MissedTickBehavior, Sleep, Timeout, error::Elapsed};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tokio_util::task::{LocalPoolHandle, TaskTracker};
 
+use adaptif_gatotkaca_threadpool::BlockingExecutor;
+
 use crate::cancellation::GatotkacaCancellationToken;
 use crate::readiness::{GatotkacaReadiness, GatotkacaRegistration, RawSource};
 use crate::runtime::{GatotkacaJoinHandle, GatotkacaRuntimeHandle, OwnedRuntime, ShutdownResult};
@@ -123,6 +125,32 @@ impl TokioHandle {
     }
 }
 
+/// The blocking pool of the reference handle: tokio's `spawn_blocking`, behind the thread pool interface.
+#[derive(Clone)]
+pub struct TokioBlockingPool(TokioHandle);
+
+impl BlockingExecutor for TokioBlockingPool {
+    type Error = JoinError;
+    type Handle<R: Send + 'static> = JoinHandle<R>;
+
+    fn spawn<F, R>(&self, func: F) -> JoinHandle<R>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        GatotkacaRuntimeHandle::spawn_blocking(&self.0, func)
+    }
+
+    // A tokio handle owns nothing: shutdown is the runtime's, so this is `false` on every handle.
+    fn is_my_pool(&self) -> bool {
+        false
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.0.shared.closed.load(Ordering::SeqCst)
+    }
+}
+
 impl GatotkacaRuntimeHandle for TokioHandle {
     type JoinError = JoinError;
     type JoinHandle<T: Send + 'static> = JoinHandle<T>;
@@ -131,6 +159,11 @@ impl GatotkacaRuntimeHandle for TokioHandle {
     type CancellationToken = CancellationToken;
     type Readiness = TokioReadiness;
     type Unconstrained<F: Future> = Unconstrained<F>;
+    type BlockingPool = TokioBlockingPool;
+
+    fn blocking_pool(&self) -> TokioBlockingPool {
+        TokioBlockingPool(self.clone())
+    }
 
     fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
