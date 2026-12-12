@@ -818,7 +818,7 @@ mod filesystem {
 
     use super::fs_impl::{Inline, InlineFs, TokioFs};
     use super::*;
-    use crate::fs::{GatotkacaDirEntry, GatotkacaFile, GatotkacaFs, GatotkacaReadDir, OpenOptions};
+    use crate::fs::{GatotkacaDirEntry, GatotkacaFile, GatotkacaFs, GatotkacaMetadata, GatotkacaReadDir, OpenOptions};
 
     /// A fresh directory under the system temp dir, removed on drop.
     struct Scratch(PathBuf);
@@ -1072,20 +1072,20 @@ mod filesystem {
             use std::os::unix::fs::PermissionsExt;
             let private = dir.path("private");
             fs.open_with(&private, OpenOptions::new().write(true).create(true).mode(0o600)).await.unwrap();
-            assert_eq!(fs.metadata(&private).await.unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(&private).unwrap().permissions().mode() & 0o777, 0o600);
         }
     }
 
     async fn permissions_and_times<F: GatotkacaFs>(fs: F, dir: Scratch) {
         let path = dir.path("t");
         fs.write(&path, "x").await.unwrap();
-        let original = fs.metadata(&path).await.unwrap().permissions();
+        let original = std::fs::metadata(&path).unwrap().permissions();
         let mut read_only = original.clone();
         read_only.set_readonly(true);
         fs.set_permissions(&path, read_only).await.unwrap();
-        assert!(fs.metadata(&path).await.unwrap().permissions().readonly());
+        assert!(fs.metadata(&path).await.unwrap().readonly());
         fs.set_permissions(&path, original.clone()).await.unwrap();
-        assert!(!fs.metadata(&path).await.unwrap().permissions().readonly());
+        assert!(!fs.metadata(&path).await.unwrap().readonly());
 
         let file = fs.open_with(&path, OpenOptions::new().write(true)).await.unwrap();
         file.set_permissions(original).await.unwrap();

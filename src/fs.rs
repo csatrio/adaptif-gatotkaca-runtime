@@ -9,8 +9,9 @@
 //! - **Inline std**: each call runs the `std::fs` operation on the polling thread. Only for executors where blocking a worker is
 //!   acceptable.
 //!
-//! The functions mirror `std::fs` one for one, and the return types are std's own: [`Metadata`], [`Permissions`],
-//! [`FileType`], [`FileTimes`], [`SeekFrom`] and [`TryLockError`].
+//! The functions mirror `std::fs` one for one, and the return types are std's own: [`Permissions`], [`FileType`],
+//! [`FileTimes`], [`SeekFrom`] and [`TryLockError`]. The exception is the result of a stat call: each implementation
+//! names its own type with an associated `Metadata`, which must implement [`GatotkacaMetadata`]. std's [`Metadata`] does.
 //!
 //! # Buffers are owned
 //!
@@ -86,6 +87,9 @@ pub trait GatotkacaFs: Clone + Send + Sync + 'static {
     /// One entry of a directory.
     type DirEntry: GatotkacaDirEntry;
 
+    /// The result of [`metadata`](Self::metadata) and [`symlink_metadata`](Self::symlink_metadata).
+    type Metadata: GatotkacaMetadata;
+
     /// Opens a file with `options`. See [`std::fs::OpenOptions::open`].
     fn open_with(&self, path: impl AsRef<Path>, options: OpenOptions) -> impl Future<Output = io::Result<Self::File>> + Send;
 
@@ -145,10 +149,10 @@ pub trait GatotkacaFs: Clone + Send + Sync + 'static {
     fn read_dir(&self, path: impl AsRef<Path>) -> impl Future<Output = io::Result<Self::ReadDir>> + Send;
 
     /// Metadata, following symbolic links. See [`std::fs::metadata`].
-    fn metadata(&self, path: impl AsRef<Path>) -> impl Future<Output = io::Result<Metadata>> + Send;
+    fn metadata(&self, path: impl AsRef<Path>) -> impl Future<Output = io::Result<Self::Metadata>> + Send;
 
     /// Metadata of the path itself, without following a symbolic link. See [`std::fs::symlink_metadata`].
-    fn symlink_metadata(&self, path: impl AsRef<Path>) -> impl Future<Output = io::Result<Metadata>> + Send;
+    fn symlink_metadata(&self, path: impl AsRef<Path>) -> impl Future<Output = io::Result<Self::Metadata>> + Send;
 
     /// Sets the permissions of a file or directory. See [`std::fs::set_permissions`].
     fn set_permissions(&self, path: impl AsRef<Path>, permissions: Permissions) -> impl Future<Output = io::Result<()>> + Send;
@@ -169,6 +173,9 @@ pub trait GatotkacaFs: Clone + Send + Sync + 'static {
 /// Dropping it closes the file. An implementation may close in the background, so errors on close are not reported; call
 /// [`sync_all`](Self::sync_all) first when they matter.
 pub trait GatotkacaFile: Send + Sync + 'static + Sized {
+    /// The result of [`metadata`](Self::metadata).
+    type Metadata: GatotkacaMetadata;
+
     /// Reads up to `len` bytes at `offset` into a new shared buffer, reading again after a short read until it has `len` bytes
     /// or reaches end of file. Fewer than `len` means end of file; none means `offset` is at or past it. `InvalidInput` if
     /// `offset + len` overflows a `u64`. The buffer is allocated up front, so `len` should be a chunk size, not a file size.
@@ -270,7 +277,7 @@ pub trait GatotkacaFile: Send + Sync + 'static + Sized {
     fn set_len(&self, size: u64) -> impl Future<Output = io::Result<()>> + Send;
 
     /// The file's metadata. See [`std::fs::File::metadata`].
-    fn metadata(&self) -> impl Future<Output = io::Result<Metadata>> + Send;
+    fn metadata(&self) -> impl Future<Output = io::Result<Self::Metadata>> + Send;
 
     /// Sets the file's permissions. See [`std::fs::File::set_permissions`].
     fn set_permissions(&self, permissions: Permissions) -> impl Future<Output = io::Result<()>> + Send;
@@ -323,6 +330,9 @@ pub trait GatotkacaReadDir: Send + 'static {
 
 /// One entry of a directory. See [`std::fs::DirEntry`].
 pub trait GatotkacaDirEntry: Send + Sync + 'static {
+    /// The result of [`metadata`](Self::metadata).
+    type Metadata: GatotkacaMetadata;
+
     /// The full path: the listed directory joined with [`file_name`](Self::file_name).
     fn path(&self) -> PathBuf;
 
@@ -330,11 +340,73 @@ pub trait GatotkacaDirEntry: Send + Sync + 'static {
     fn file_name(&self) -> OsString;
 
     /// The entry's metadata, not following a symbolic link. See [`std::fs::DirEntry::metadata`].
-    fn metadata(&self) -> impl Future<Output = io::Result<Metadata>> + Send;
+    fn metadata(&self) -> impl Future<Output = io::Result<Self::Metadata>> + Send;
 
     /// The entry's type, not following a symbolic link. Often free, from the listing itself. See
     /// [`std::fs::DirEntry::file_type`].
     fn file_type(&self) -> impl Future<Output = io::Result<FileType>> + Send;
+}
+
+/// The result of a stat call: the fields of [`std::fs::Metadata`], as methods an implementation provides from its own stat
+/// (`std`, or io_uring's `statx`). Implemented for [`std::fs::Metadata`] here.
+pub trait GatotkacaMetadata: Send + Sync + 'static {
+    /// The size in bytes. See [`std::fs::Metadata::len`].
+    fn len(&self) -> u64;
+
+    /// Whether this is a directory, not following a symbolic link. See [`std::fs::Metadata::is_dir`].
+    fn is_dir(&self) -> bool;
+
+    /// Whether this is a regular file, not following a symbolic link. See [`std::fs::Metadata::is_file`].
+    fn is_file(&self) -> bool;
+
+    /// Whether this is a symbolic link. See [`std::fs::Metadata::is_symlink`].
+    fn is_symlink(&self) -> bool;
+
+    /// Whether the permissions forbid writing. See [`std::fs::Permissions::readonly`].
+    fn readonly(&self) -> bool;
+
+    /// The last modification time. See [`std::fs::Metadata::modified`].
+    fn modified(&self) -> io::Result<SystemTime>;
+
+    /// The last access time. See [`std::fs::Metadata::accessed`].
+    fn accessed(&self) -> io::Result<SystemTime>;
+
+    /// The creation time. See [`std::fs::Metadata::created`].
+    fn created(&self) -> io::Result<SystemTime>;
+}
+
+impl GatotkacaMetadata for Metadata {
+    fn len(&self) -> u64 {
+        Metadata::len(self)
+    }
+
+    fn is_dir(&self) -> bool {
+        Metadata::is_dir(self)
+    }
+
+    fn is_file(&self) -> bool {
+        Metadata::is_file(self)
+    }
+
+    fn is_symlink(&self) -> bool {
+        Metadata::is_symlink(self)
+    }
+
+    fn readonly(&self) -> bool {
+        Metadata::permissions(self).readonly()
+    }
+
+    fn modified(&self) -> io::Result<SystemTime> {
+        Metadata::modified(self)
+    }
+
+    fn accessed(&self) -> io::Result<SystemTime> {
+        Metadata::accessed(self)
+    }
+
+    fn created(&self) -> io::Result<SystemTime> {
+        Metadata::created(self)
+    }
 }
 
 /// How to open a file, for [`GatotkacaFs::open_with`]. Mirrors [`std::fs::OpenOptions`].

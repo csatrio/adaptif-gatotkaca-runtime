@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Breaking for implementors and callers: the stat calls return an associated `Metadata` type instead of std's. `GatotkacaFs`,
+  `GatotkacaFile` and `GatotkacaDirEntry` each have `type Metadata: GatotkacaMetadata`. The new trait `GatotkacaMetadata`
+  has `len`, `is_dir`, `is_file`, `is_symlink`, `readonly`, `modified`, `accessed` and `created`. std's `Metadata` implements
+  it. `permissions()` is no longer on the metadata: use `readonly()`, or a directory entry's `file_type()`. Completion-based
+  implementations can now stat with their own calls (io_uring `statx`) without converting to std's type.
+
 ## [0.5.0] - 2026-12-06
 
 Unix-domain sockets complete `net` (TCP, UDP and Unix on one set of traits), the zero-copy calls use `bytes::Bytes` directly,

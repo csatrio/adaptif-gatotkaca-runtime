@@ -96,6 +96,7 @@ fn owned(path: impl AsRef<Path>) -> PathBuf {
 
 impl<X: Offload> GatotkacaFs for StdFs<X> {
     type File = StdFile<X>;
+    type Metadata = Metadata;
     type ReadDir = StdReadDir<X>;
     type DirEntry = StdDirEntry<X>;
 
@@ -313,6 +314,8 @@ fn pwrite_all(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
 // Cursor calls use std's `Read`, `Write` and `Seek` for `&File`, so the OS keeps the cursor. `read_bytes_at` keeps the
 // default (read into a `Vec`, then convert): std has no registered buffers to read into.
 impl<X: Offload> GatotkacaFile for StdFile<X> {
+    type Metadata = Metadata;
+
     fn write_bytes_at(&self, buf: Bytes, offset: u64) -> impl Future<Output = (io::Result<()>, Bytes)> + Send {
         // Writes from the shared buffer itself, with no copy into a `Vec`: a clone goes to the call, the original comes back.
         let data = buf.clone();
@@ -471,6 +474,8 @@ impl<X: Offload> StdDirEntry<X> {
 }
 
 impl<X: Offload> GatotkacaDirEntry for StdDirEntry<X> {
+    type Metadata = Metadata;
+
     fn path(&self) -> PathBuf {
         self.entry.path()
     }
