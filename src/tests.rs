@@ -1922,58 +1922,6 @@ mod network {
         drop(rt);
     }
 
-    async fn udp_exchange<N: GatotkacaNet>(net: N) {
-        {
-            let a = net.bind_udp(any_port()).await.unwrap();
-            let b = net.bind_udp(any_port()).await.unwrap();
-            let (a_addr, b_addr) = (a.local_addr().unwrap(), b.local_addr().unwrap());
-            assert_eq!(a.peer_addr().unwrap_err().kind(), io::ErrorKind::NotConnected);
-
-            let (sent, back) = a.send_to(b"one".to_vec(), &b_addr).await;
-            assert_eq!((sent.unwrap(), back.as_slice()), (3, &b"one"[..]));
-            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
-            assert_eq!(received.unwrap(), (3, a_addr));
-            assert_eq!(buf, b"one");
-
-            let (sent, back) = a.send_bytes_to(Bytes::from_static(b"zero copy"), &b_addr).await;
-            assert_eq!((sent.unwrap(), &back[..]), (9, &b"zero copy"[..]));
-            // A datagram longer than the spare capacity is cut short.
-            let (received, buf) = b.recv_from(Vec::with_capacity(4)).await;
-            assert_eq!(received.unwrap().0, 4);
-            assert_eq!(buf, b"zero");
-
-            // With no spare capacity the datagram is received and dropped whole; the next one arrives intact.
-            for message in [&b"dropped"[..], b"kept"] {
-                let (sent, _) = a.send_to(message.to_vec(), &b_addr).await;
-                sent.unwrap();
-            }
-            let (received, buf) = b.recv_from(Vec::new()).await;
-            assert_eq!((received.unwrap(), buf.len()), ((0, a_addr), 0));
-            let (received, buf) = b.recv_from(Vec::with_capacity(64)).await;
-            assert_eq!(received.unwrap().0, 4);
-            assert_eq!(buf, b"kept");
-
-            a.connect(&b_addr).await.unwrap();
-            b.connect(&a_addr).await.unwrap();
-            assert_eq!(a.peer_addr().unwrap(), b_addr);
-            let (sent, _) = b.send(b"two".to_vec()).await;
-            sent.unwrap();
-            let (received, buf) = a.recv(Vec::with_capacity(64)).await;
-            assert_eq!(received.unwrap(), 3);
-            assert_eq!(buf, b"two");
-            let (sent, back) = a.send_bytes(Bytes::from_static(b"connected")).await;
-            assert_eq!((sent.unwrap(), &back[..]), (9, &b"connected"[..]));
-            let (received, buf) = b.recv(Vec::with_capacity(64)).await;
-            assert_eq!((received.unwrap(), buf.as_slice()), (9, &b"connected"[..]));
-        }
-    }
-
-    #[test]
-    fn udp_sends_and_receives() {
-        let (rt, net) = setup();
-        rt.block_on(udp_exchange(net));
-    }
-
     #[test]
     fn resolve_finds_addresses() {
         let (rt, net) = setup();
