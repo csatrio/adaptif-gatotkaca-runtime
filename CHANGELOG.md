@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-13
+
+The runtime handle hands out the thread pool interface (`blocking_pool`), and the filesystem stat calls return an
+associated `Metadata` type instead of std's, so completion-based implementations can stat with their own calls. Breaking for
+implementors: see Changed.
+
 ### Added
 
 - `GatotkacaRuntimeHandle::blocking_pool()`, with the associated type `BlockingPool`: the runtime's blocking pool as
@@ -232,7 +238,8 @@ unaffected.
 - `task_local` module: `GatotkacaTaskLocal`, an interface only; implementations choose how keys are stored.
 - A documented safety contract for thread-per-core runtimes that meet the `Send + Sync` bounds with `unsafe impl`.
 
-[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/csatrio/adaptif-gatotkaca-runtime/compare/v0.2.0...v0.3.0

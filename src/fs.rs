@@ -349,6 +349,8 @@ pub trait GatotkacaDirEntry: Send + Sync + 'static {
 
 /// The result of a stat call: the fields of [`std::fs::Metadata`], as methods an implementation provides from its own stat
 /// (`std`, or io_uring's `statx`). Implemented for [`std::fs::Metadata`] here.
+// `len` is a file's size, as on `std::fs::Metadata`, not a collection's length: an `is_empty` would add API for no reason.
+#[allow(clippy::len_without_is_empty)]
 pub trait GatotkacaMetadata: Send + Sync + 'static {
     /// The size in bytes. See [`std::fs::Metadata::len`].
     fn len(&self) -> u64;
